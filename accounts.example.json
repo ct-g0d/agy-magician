@@ -1,0 +1,21 @@
+{
+  "browserDevToolsActivePort": "C:\\Users\\YOUR_USERNAME\\AppData\\Local\\Google\\Chrome\\User Data\\DevToolsActivePort",
+  "accounts": {
+    "account1": {
+      "displayName": "Primary Account",
+      "googleUserIndex": 0,
+      "expectedEmail": "you@example.com",
+      "connectorHandle": "AGY Magician",
+      "defaultModel": "highest",
+      "requireExplicitApproval": true
+    },
+    "account2": {
+      "displayName": "Secondary Account",
+      "googleUserIndex": 1,
+      "expectedEmail": "you+secondary@example.com",
+      "connectorHandle": "AGY Magician",
+      "defaultModel": "highest",
+      "requireExplicitApproval": false
+    }
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "defaultRoot": "./workspace",
+  "backupOnOverwrite": true,
+  "maxWriteBytes": 300000
+}

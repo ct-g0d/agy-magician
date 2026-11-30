@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "gemini-web-bridge": {
+      "command": "node",
+      "args": [
+        "C:/path/to/agy-magician/agy-mcp.mjs"
+      ],
+      "env": {
+        "BRIDGE_ACCOUNT": "account1",
+        "BRIDGE_PROVIDER_NAME": "Primary Account"
+      }
+    }
+  }
+}

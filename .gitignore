@@ -1,0 +1,22 @@
+# Local personal config (copy from *.example.json)
+accounts.json
+folders.json
+mcp_config.json
+
+# Runtime secrets & OAuth tokens (NEVER commit!)
+oauth-store.json
+passcode.txt
+local-api-token.txt
+
+# Runtime logs, jobs, backups, replies & scratch data
+bridge.log
+bridge.log.old
+jobs/
+backups/
+bridge-replies/
+test-workspace/
+workspace/
+chrome-profiles/
+node_modules/
+.DS_Store
+Thumbs.db
