@@ -26,10 +26,10 @@ Local Bridge Server (server.mjs on 127.0.0.1:38471)
 - `check_gemini_limits` — Inspects available models and any visible quota/reset notices without sending a prompt.
 
 **2. Gemini-side tools (`server.mjs` at `/mcp`)**
-- `list_files` — Lists local drives or folder trees (supports absolute paths or `job:<jobId>`).
-- `read_file` — Reads local files; auto-compacts large JSON exports (> 200 KB) by skipping giant trailing cache blobs (such as `indexedDB`) and supports `#offset=<bytes>` chunking for other large files.
-- `search_files` — Case-insensitive search across files with chunked streaming for large text/JSON files and escaped-quote matching.
-- `write_file` — Creates or overwrites text files (automatically backs up overwritten files to `backups/`; blocked on read-only jobs and `.git`/`.env`).
+- `list_files` — Lists local drives or full folder contents without a tiny item cutoff (supports absolute paths or `job:<jobId>`).
+- `read_file` — Reads local files in full up to 2 MB; auto-compacts huge JSON exports (> 2 MB) by skipping giant trailing cache blobs (such as `indexedDB`) and supports `#offset=<bytes>` chunking for other multi-MB files.
+- `search_files` — Case-insensitive search matching both file/folder names (including media/binary files) and text file contents, with streaming search for large files and escaped-quote matching.
+- `write_file` — Creates or overwrites text files with no arbitrary size cap (automatically backs up overwritten files to `backups/`; blocked on read-only jobs and `.git`/`.env`).
 - `save_note_for_antigravity` — Archives markdown plans/notes into `bridge-replies/`.
 
 ### Built-In Safeguards
