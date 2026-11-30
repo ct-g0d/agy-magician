@@ -22,7 +22,7 @@ function loadFolderConfig() {
   const fallback = {
     defaultRoot: path.resolve(process.env.BRIDGE_ROOT || path.join(__dirname, 'workspace')),
     backupOnOverwrite: true,
-    maxWriteBytes: 300_000,
+    maxWriteBytes: 0,
   };
   try {
     if (fs.existsSync(FOLDERS_FILE)) {
@@ -30,7 +30,7 @@ function loadFolderConfig() {
       return {
         defaultRoot: path.resolve(parsed.defaultRoot || fallback.defaultRoot),
         backupOnOverwrite: parsed.backupOnOverwrite !== false,
-        maxWriteBytes: Number(parsed.maxWriteBytes || fallback.maxWriteBytes),
+        maxWriteBytes: Number(parsed.maxWriteBytes ?? fallback.maxWriteBytes),
       };
     }
   } catch {
@@ -232,19 +232,28 @@ function localDriveRoots() {
 }
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.next', 'dist', 'build', 'target', '__pycache__', '.venv']);
+const BINARY_EXTENSIONS = new Set([
+  '.flac', '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.opus', '.wma',
+  '.mp4', '.mkv', '.avi', '.mov', '.webm', '.wmv',
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.psd', '.tiff',
+  '.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz', '.iso',
+  '.exe', '.dll', '.msi', '.bin', '.sys', '.so', '.dylib', '.pdf', '.woff', '.woff2', '.ttf', '.otf',
+]);
 
 function listTree(dir, baseDir, depth = 0, maxDepth = 4, results = []) {
-  if (depth > maxDepth || results.length >= 250) return results;
+  if (depth > maxDepth) return results;
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
-    if (SKIP_DIRS.has(entry.name)) continue;
+    if (depth > 0 && SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (!isAllowedPath(full)) continue;
     const rel = path.relative(baseDir, full).replace(/\\/g, '/');
     if (entry.isDirectory()) {
       results.push({ path: rel, type: 'directory' });
-      try { listTree(full, baseDir, depth + 1, maxDepth, results); } catch (err) {
-        if (!['EACCES', 'EPERM', 'ENOENT'].includes(err.code)) throw err;
+      if (depth < maxDepth && !SKIP_DIRS.has(entry.name)) {
+        try { listTree(full, baseDir, depth + 1, maxDepth, results); } catch (err) {
+          if (!['EACCES', 'EPERM', 'ENOENT'].includes(err.code)) throw err;
+        }
       }
     } else if (entry.isFile()) {
       try {
@@ -254,12 +263,11 @@ function listTree(dir, baseDir, depth = 0, maxDepth = 4, results = []) {
         if (!['EACCES', 'EPERM', 'ENOENT'].includes(err.code)) throw err;
       }
     }
-    if (results.length >= 250) break;
   }
   return results;
 }
 
-const LARGE_TEXT_EXTENSIONS = new Set(['.json', '.jsonl', '.ndjson', '.txt', '.csv', '.tsv', '.log', '.xml', '.md']);
+const LARGE_TEXT_EXTENSIONS = new Set(['.json', '.jsonl', '.ndjson', '.txt', '.csv', '.tsv', '.log', '.xml', '.md', '.js', '.ts', '.jsx', '.tsx', '.mjs', '.cjs', '.py', '.html', '.css', '.sql', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.sh', '.ps1', '.bat']);
 
 function buildSearchPattern(query) {
   const escaped = RegExp.escape(query);
@@ -280,7 +288,7 @@ function searchLargeTextFile(full, relativePath, query, results, budget) {
   let processed = 0;
   let previousNewline = -1;
   try {
-    while (results.length < 60 && Date.now() < budget.deadline) {
+    while (results.length < budget.maxMatches && Date.now() < budget.deadline) {
       const count = fs.readSync(fd, buffer, 0, buffer.length, null);
       const text = carry + (count ? decoder.write(buffer.subarray(0, count)) : decoder.end());
       // Keep the possible start of a split match and enough text for its excerpt.
@@ -295,12 +303,13 @@ function searchLargeTextFile(full, relativePath, query, results, budget) {
       };
 
       pattern.lastIndex = 0;
-      for (let match; results.length < 60 && (match = pattern.exec(text)) && match.index < consumed;) {
+      for (let match; results.length < budget.maxMatches && (match = pattern.exec(text)) && match.index < consumed;) {
         advanceLine(match.index);
-        const start = Math.max(previousNewline - processed + 1, match.index - 70, 0);
-        const end = Math.min(nextNewline === -1 ? text.length : nextNewline, start + 220);
+        const start = Math.max(previousNewline - processed + 1, match.index - 120, 0);
+        const end = Math.min(nextNewline === -1 ? text.length : nextNewline, start + 1000);
         results.push({
           path: relativePath,
+          matchType: 'content',
           line,
           column: processed + match.index - previousNewline,
           text: text.slice(start, end).trimEnd().toWellFormed(),
@@ -317,43 +326,68 @@ function searchLargeTextFile(full, relativePath, query, results, budget) {
   }
 }
 
-function searchFiles(dir, baseDir, query, results = [], budget = { entries: 20_000, deadline: Date.now() + 2_000 }) {
+function isLikelyBinaryFile(full) {
+  const ext = path.extname(full).toLowerCase();
+  if (BINARY_EXTENSIONS.has(ext)) return true;
+  if (LARGE_TEXT_EXTENSIONS.has(ext)) return false;
+  try {
+    const fd = fs.openSync(full, 'r');
+    const probe = Buffer.allocUnsafe(2048);
+    let n = 0;
+    try { n = fs.readSync(fd, probe, 0, probe.length, 0); } finally { fs.closeSync(fd); }
+    for (let i = 0; i < n; i++) {
+      if (probe[i] === 0) return true;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function searchFiles(dir, baseDir, query, results = [], budget = { entries: 200_000, maxMatches: 5_000, deadline: Date.now() + 15_000 }) {
   const needle = query.toLowerCase();
   const escapedNeedle = query.includes('"') && !query.includes('\\"') ? query.replace(/"/g, '\\"').toLowerCase() : null;
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
-    if (results.length >= 60 || --budget.entries <= 0 || Date.now() >= budget.deadline) break;
+    if (results.length >= budget.maxMatches || --budget.entries <= 0 || Date.now() >= budget.deadline) break;
     if (SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (!isAllowedPath(full)) continue;
+    const relativePath = path.relative(baseDir, full).replace(/\\/g, '/');
+    const nameMatched = entry.name.toLowerCase().includes(needle);
     if (entry.isDirectory()) {
+      if (nameMatched && results.length < budget.maxMatches) {
+        results.push({ path: relativePath, matchType: 'directory_name' });
+      }
       try { searchFiles(full, baseDir, query, results, budget); } catch (err) {
         if (!['EACCES', 'EPERM', 'ENOENT'].includes(err.code)) throw err;
       }
     } else if (entry.isFile()) {
       try {
         const stat = fs.statSync(full);
-        const relativePath = path.relative(baseDir, full).replace(/\\/g, '/');
-        if (stat.size > 250_000) {
-          if (LARGE_TEXT_EXTENSIONS.has(path.extname(full).toLowerCase())) {
-            searchLargeTextFile(full, relativePath, query, results, budget);
-          }
+        if (nameMatched && results.length < budget.maxMatches) {
+          results.push({ path: relativePath, matchType: 'filename', sizeBytes: stat.size });
+        }
+        if (isLikelyBinaryFile(full)) continue;
+        if (stat.size > 1_000_000) {
+          searchLargeTextFile(full, relativePath, query, results, budget);
           continue;
         }
         const text = fs.readFileSync(full, 'utf8');
         const lines = text.split(/\r?\n/);
         lines.forEach((line, idx) => {
           const lowerLine = line.toLowerCase();
-          if (results.length < 60 && (lowerLine.includes(needle) || (escapedNeedle && lowerLine.includes(escapedNeedle)))) {
+          if (results.length < budget.maxMatches && (lowerLine.includes(needle) || (escapedNeedle && lowerLine.includes(escapedNeedle)))) {
             results.push({
               path: relativePath,
+              matchType: 'content',
               line: idx + 1,
-              text: line.slice(0, 220).toWellFormed(),
+              text: line.slice(0, 1000).toWellFormed(),
             });
           }
         });
       } catch {
-        // skip binary/unreadable files
+        // skip unreadable files
       }
     }
   }
@@ -367,7 +401,7 @@ function parseReadRange(rawPath) {
   return {
     filePath: m[1],
     offset: Math.max(0, Number(m[2]) || 0),
-    limit: m[3] ? Math.min(Math.max(1024, Number(m[3]) || 150_000), 180_000) : 150_000,
+    limit: m[3] ? Math.min(Math.max(1024, Number(m[3]) || 1_000_000), 2_000_000) : 1_000_000,
   };
 }
 
@@ -448,8 +482,8 @@ function tryCompactLargeJson(target, fileSize) {
   if (!parsed) return null;
   const compacted = compactNestedJsonValue(parsed, 0);
   let jsonText = JSON.stringify(compacted);
-  if (jsonText.length > 165_000) {
-    jsonText = `${jsonText.slice(0, 165_000).toWellFormed()}\n... [compacted JSON truncated at 165,000 chars]`;
+  if (jsonText.length > 1_500_000) {
+    jsonText = `${jsonText.slice(0, 1_500_000).toWellFormed()}\n... [compacted JSON truncated at 1,500,000 chars]`;
   }
   const header = `[Large JSON file: ${(fileSize / 1048576).toFixed(2)} MB | Compacted structured view (${jsonText.length} chars)${omittedNote ? ' | ' + omittedNote : ''} | For raw bytes, append "#offset=<bytes>" to path]\n`;
   return header + jsonText;
@@ -461,7 +495,7 @@ function readLargeFileSmart(target, statSize, displayPath, offset, limit) {
     if (compacted) return compacted;
   }
   const start = Math.min(offset ?? 0, statSize);
-  const chunkBytes = Math.min(limit || 150_000, 180_000, Math.max(0, statSize - start));
+  const chunkBytes = Math.min(limit || 1_000_000, 2_000_000, Math.max(0, statSize - start));
   const buf = Buffer.allocUnsafe(chunkBytes);
   if (chunkBytes > 0) {
     const fd = fs.openSync(target, 'r');
@@ -686,7 +720,7 @@ function callTool(name, args = {}) {
       for (const item of items) item.path = path.join(target, item.path).replace(/\\/g, '/');
     }
     return {
-      content: [{ type: 'text', text: JSON.stringify({ root: absolute ? target.replace(/\\/g, '/') : path.basename(DEFAULT_ROOT_DIR), items }, null, 2) }],
+      content: [{ type: 'text', text: JSON.stringify({ root: absolute ? target.replace(/\\/g, '/') : path.basename(DEFAULT_ROOT_DIR), totalItems: items.length, items }) }],
     };
   }
 
@@ -703,7 +737,7 @@ function callTool(name, args = {}) {
       const target = resolveJobPath(job, rest);
       const stat = fs.statSync(target);
       if (!stat.isFile()) throw new Error('Target is not a file.');
-      if (stat.size > 200_000 || range.offset !== null) {
+      if (stat.size > 2_000_000 || range.offset !== null) {
         return { content: [{ type: 'text', text: readLargeFileSmart(target, stat.size, range.filePath, range.offset, range.limit) }] };
       }
       return { content: [{ type: 'text', text: fs.readFileSync(target, 'utf8') }] };
@@ -711,7 +745,7 @@ function callTool(name, args = {}) {
     const target = resolveFilePath(DEFAULT_ROOT_DIR, range.filePath);
     const stat = fs.statSync(target);
     if (!stat.isFile()) throw new Error('Target is not a file.');
-    if (stat.size > 200_000 || range.offset !== null) {
+    if (stat.size > 2_000_000 || range.offset !== null) {
       return { content: [{ type: 'text', text: readLargeFileSmart(target, stat.size, range.filePath, range.offset, range.limit) }] };
     }
     return { content: [{ type: 'text', text: fs.readFileSync(target, 'utf8') }] };
@@ -724,24 +758,24 @@ function callTool(name, args = {}) {
     if (jm) {
       const job = getFileJob(jm[1]);
       const target = resolveJobPath(job, args.subpath || '.');
-      const budget = { entries: 20_000, deadline: Date.now() + 2_000 };
+      const budget = { entries: 200_000, maxMatches: 5_000, deadline: Date.now() + 15_000 };
       const matches = searchFiles(target, target, jm[2], [], budget);
-      const truncated = budget.entries <= 0 || Date.now() >= budget.deadline || matches.length >= 60;
-      return { content: [{ type: 'text', text: JSON.stringify({ jobId: job.jobId, matches, truncated }, null, 2) }] };
+      const truncated = budget.entries <= 0 || Date.now() >= budget.deadline || matches.length >= budget.maxMatches;
+      return { content: [{ type: 'text', text: JSON.stringify({ jobId: job.jobId, totalMatches: matches.length, matches, truncated }) }] };
     }
     const roots = args.subpath ? [resolveFilePath(DEFAULT_ROOT_DIR, args.subpath)] : localDriveRoots();
-    const budget = { entries: 20_000, deadline: Date.now() + 2_000 };
+    const budget = { entries: 200_000, maxMatches: 5_000, deadline: Date.now() + 15_000 };
     const matches = [];
     for (const root of roots) {
-      if (budget.entries <= 0 || Date.now() >= budget.deadline || matches.length >= 60) break;
+      if (budget.entries <= 0 || Date.now() >= budget.deadline || matches.length >= budget.maxMatches) break;
       const start = matches.length;
       try { searchFiles(root, root, rawQuery, matches, budget); } catch (err) {
         if (args.subpath || !['EACCES', 'EPERM', 'ENOENT'].includes(err.code)) throw err;
       }
       for (const item of matches.slice(start)) item.path = path.join(root, item.path).replace(/\\/g, '/');
     }
-    const truncated = budget.entries <= 0 || Date.now() >= budget.deadline || matches.length >= 60;
-    return { content: [{ type: 'text', text: JSON.stringify({ matches, truncated }, null, 2) }] };
+    const truncated = budget.entries <= 0 || Date.now() >= budget.deadline || matches.length >= budget.maxMatches;
+    return { content: [{ type: 'text', text: JSON.stringify({ totalMatches: matches.length, matches, truncated }) }] };
   }
 
   if (name === 'save_note_for_antigravity') {
@@ -797,7 +831,7 @@ function callTool(name, args = {}) {
   if (name === 'write_file') {
     if (!args.path) throw new Error('Missing required argument: path');
     const content = String(args.content ?? '');
-    if (Buffer.byteLength(content, 'utf8') > folderCfg.maxWriteBytes) {
+    if (folderCfg.maxWriteBytes > 0 && Buffer.byteLength(content, 'utf8') > folderCfg.maxWriteBytes) {
       throw new Error(`Content exceeds max write size (${folderCfg.maxWriteBytes} bytes).`);
     }
 
@@ -904,7 +938,7 @@ function readBody(req) {
     req.setEncoding('utf8');
     req.on('data', (chunk) => {
       raw += chunk;
-      if (raw.length > 2_000_000) {
+      if (raw.length > 50_000_000) {
         req.destroy();
         reject(new Error('Body too large'));
       }
