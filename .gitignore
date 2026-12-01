@@ -17,6 +17,8 @@ bridge-replies/
 test-workspace/
 workspace/
 chrome-profiles/
+helium-agent-profile/
+agent-browser-profile/
 node_modules/
 .DS_Store
 Thumbs.db

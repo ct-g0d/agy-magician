@@ -13,9 +13,24 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function getHeliumWsUrl(cfg) {
+async function getHeliumWsUrl(cfg) {
+  const debugPort = Number(cfg.browserDebugPort || 0);
+  if (debugPort > 0) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${debugPort}/json/version`);
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.webSocketDebuggerUrl) return data.webSocketDebuggerUrl;
+      }
+    } catch {
+      // fall through to clear error or DevToolsActivePort fallback
+    }
+    throw new Error(
+      `Dedicated agent browser is not running on port ${debugPort}. Launch it with --remote-debugging-port=${debugPort} and a dedicated --user-data-dir.`
+    );
+  }
   const portFile = cfg.browserDevToolsActivePort || cfg.heliumDevToolsActivePort;
-  if (!fs.existsSync(portFile)) {
+  if (!portFile || !fs.existsSync(portFile)) {
     throw new Error(
       'Helium remote debugging is not active. Open chrome://inspect/#remote-debugging in Helium and turn Remote debugging ON.'
     );
@@ -197,7 +212,7 @@ export async function closeGeminiTab(_account, targetId) {
   activeTabs.delete(targetId);
   try {
     const cfg = loadConfig();
-    const wsUrl = getHeliumWsUrl(cfg);
+    const wsUrl = await getHeliumWsUrl(cfg);
     await sharedCdp.ensureConnected(wsUrl);
     const closed = await sharedCdp.send('Target.closeTarget', { targetId });
     if (closed?.success === true) return;
@@ -577,7 +592,7 @@ export async function checkGeminiLimits(account) {
   if (acct.googleUserIndex === null || acct.googleUserIndex === undefined) {
     return { ok: false, error: `Account "${account}" has no Helium /u/N slot configured.` };
   }
-  const wsUrl = getHeliumWsUrl(cfg);
+  const wsUrl = await getHeliumWsUrl(cfg);
   await sharedCdp.ensureConnected(wsUrl);
   const geminiUrl = `https://gemini.google.com/u/${acct.googleUserIndex}/app`;
   const { targetId } = await sharedCdp.send('Target.createTarget', { url: geminiUrl, background: true });
@@ -634,7 +649,7 @@ export async function probeGeminiPicker(account) {
   const cfg = loadConfig();
   const acct = cfg.accounts[account];
   if (!acct) throw new Error(`Unknown account: ${account}`);
-  const wsUrl = getHeliumWsUrl(cfg);
+  const wsUrl = await getHeliumWsUrl(cfg);
   await sharedCdp.ensureConnected(wsUrl);
   const geminiUrl = `https://gemini.google.com/u/${acct.googleUserIndex}/app`;
   const { targetId } = await sharedCdp.send('Target.createTarget', { url: geminiUrl, background: true });
@@ -673,7 +688,7 @@ async function triggerGeminiPromptInternal({ account, prompt, mode = 'chat', mod
     };
   }
 
-  const wsUrl = getHeliumWsUrl(cfg);
+  const wsUrl = await getHeliumWsUrl(cfg);
   await sharedCdp.ensureConnected(wsUrl);
 
   const geminiUrl = `https://gemini.google.com/u/${acct.googleUserIndex}/app`;
@@ -763,7 +778,7 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
 
       if (handle) {
         await sharedCdp.send('Input.insertText', { text: '@' }, sessionId);
-        await sleep(450);
+        await sleep(500);
         await sharedCdp.send('Input.insertText', { text: handle }, sessionId);
         let attached = false;
         for (let pickTry = 0; pickTry < 8; pickTry++) {
@@ -771,14 +786,19 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
           attached = await sharedCdp.evalJs(sessionId, `((name) => {
             ${DEEP_HELPER}
             const target = name.toLowerCase();
-            const items = __qAll('[role="option"], [role="menuitem"], mat-option, li, button, [role="button"], .cdk-overlay-container *');
-            const match = items.find(el => {
-              if (el.closest('user-query, model-response, nav, aside')) return false;
+            const editor = __findEditor();
+            const eRect = editor ? editor.getBoundingClientRect() : null;
+            const inOverlay = __qAll('.cdk-overlay-container [role="option"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container mat-option, .cdk-overlay-container button, [role="listbox"] [role="option"], [role="menu"] [role="menuitem"]');
+            const fallback = __qAll('[role="option"], [role="menuitem"], mat-option');
+            const candidates = inOverlay.length ? inOverlay : fallback;
+            const match = candidates.find(el => {
+              if (el.closest('user-query, model-response, nav, aside, bard-sidenav, side-navigation-v2, conversations-list, .conversation-items-container')) return false;
               const rect = el.getBoundingClientRect();
               if (rect.width < 20 || rect.height < 14 || rect.height > 120) return false;
+              if (eRect && rect.right < eRect.left) return false;
               const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
               if (!txt || txt.length > 140) return false;
-              return txt.includes(target) && !Array.from(el.children).some(ch => (ch.innerText || '').toLowerCase().includes(target) && ch.getBoundingClientRect().height >= 14);
+              return txt.includes(target);
             });
             if (match) { match.click(); return true; }
             return false;
