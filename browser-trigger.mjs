@@ -485,18 +485,32 @@ async function verifySendAccepted(sessionId, previousUserQueries = null, taskSta
       const toast = __qAll('[role="alert"], .mat-mdc-snack-bar-label, snack-bar-container')
         .map(el => (el.textContent || '').trim()).filter(Boolean).join(' | ');
       const hasErrorToast = /something went wrong/i.test(toast);
-      const taskConsent = __qAll('[role="dialog"], mat-dialog-container, .cdk-overlay-pane')
-        .some(el => /hand off tasks to gemini/i.test((el.innerText || el.textContent || '')));
+      const taskConsentDialog = __qAll('[role="dialog"], mat-dialog-container, .cdk-overlay-pane')
+        .find(el => /hand off tasks to gemini/i.test((el.innerText || el.textContent || '')));
+      let clickedTaskContinue = false;
+      if (taskConsentDialog) {
+        const contBtn = __qAll('button', taskConsentDialog).find(b =>
+          !b.disabled && /^(continue|got it|get started|agree|i agree|继续|同意)$/i.test((b.innerText || b.textContent || '').trim())
+        );
+        if (contBtn) {
+          contBtn.click();
+          clickedTaskContinue = true;
+        }
+      }
       const userQueries = __qAll('user-query, .user-query-container, [data-test-id="user-query"], task-user-query').length;
       const stopBtn = __qAll('button').some(b => {
         const l = (b.getAttribute('aria-label') || b.textContent || '').toLowerCase();
         return /${STOP_LABEL}/.test(l) || (l.trim() === 'stop' && b.closest('input-area-v2, rich-textarea, form'));
       });
-      return { editorLen: editorText.length, hasErrorToast, toast, taskConsent, userQueries, stopBtn, url: location.href };
+      return { editorLen: editorText.length, hasErrorToast, toast, taskConsent: Boolean(taskConsentDialog), clickedTaskContinue, userQueries, stopBtn, url: location.href };
     })()`);
 
+    if (check?.clickedTaskContinue) {
+      await sleep(1200);
+      continue;
+    }
     if (check?.taskConsent) {
-      return { accepted: false, fatal: true, reason: 'Task mode requires accepting Google\'s one-time "Hand off tasks to Gemini" consent dialog in Gemini Web for this account first.' };
+      return { accepted: false, fatal: true, reason: 'Task mode showed "Hand off tasks to Gemini" dialog without a clickable Continue button.' };
     }
 
     const submitted = previousUserQueries === null
