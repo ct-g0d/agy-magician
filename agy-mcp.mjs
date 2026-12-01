@@ -43,7 +43,7 @@ async function localFetch(urlPath, opts = {}) {
 }
 
 const APPROVAL_NOTE = REQUIRES_EXPLICIT_USER_CONFIRM
-  ? ` IMPORTANT FOR ${PROVIDER_NAME}: Before using this tool, if the user has NOT explicitly clarified to use ${PROVIDER_NAME}, you MUST ask the user first. If the user times out or does not answer, do NOT use this tool—skip it and proceed without Gemini Web. Only set userApproved=true after explicit user confirmation.`
+  ? ` IMPORTANT FOR ${PROVIDER_NAME}: ${PROVIDER_NAME} defaults to NOT using Anti-Gemini Magician. Do NOT call this tool unless the user's prompt or parent directions explicitly specify using Magician for ${PROVIDER_NAME}. Otherwise skip Gemini Web and complete the task directly yourself. Only set userApproved=true when explicitly instructed.`
   : '';
 
 const approvalSchema = REQUIRES_EXPLICIT_USER_CONFIRM ? {
