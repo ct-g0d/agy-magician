@@ -232,9 +232,10 @@ async function handleToolCall(name, args = {}) {
       await sleep(2500);
       const latest = await localFetch(`/local/jobs/${job.jobId}?account=${encodeURIComponent(LOCKED_ACCOUNT)}`);
       if (latest.status === 'completed') {
-        const fallbackNote = latest.fellBackToPlanOnly
-          ? '\n*(Note: Write approval was skipped/timed out, so the bridge automatically fell back to read-only plan-only mode.)*\n'
-          : '';
+        const notes = [];
+        if (latest.fellBackToHydrogen) notes.push(`4 Neon was unavailable (${latest.fallbackReason || 'stalled'}), so the bridge automatically fell back to 4 Hydrogen.`);
+        if (latest.fellBackToPlanOnly) notes.push('Write approval was skipped/timed out, so the bridge automatically fell back to read-only plan-only mode.');
+        const fallbackNote = notes.length ? `\n*(Note: ${notes.join(' ')})*\n` : '';
         return {
           content: [
             {
@@ -269,11 +270,15 @@ async function handleToolCall(name, args = {}) {
       return { isError: true, content: [{ type: 'text', text: latest.error || 'Gemini job failed.' }] };
     }
     if (latest.status === 'completed') {
+      const notes = [];
+      if (latest.fellBackToHydrogen) notes.push(`4 Neon was unavailable (${latest.fallbackReason || 'stalled'}), so the bridge automatically fell back to 4 Hydrogen.`);
+      if (latest.fellBackToPlanOnly) notes.push('Write approval was skipped/timed out, so the bridge automatically fell back to read-only plan-only mode.');
+      const fallbackNote = notes.length ? `\n*(Note: ${notes.join(' ')})*\n` : '';
       return {
         content: [
           {
             type: 'text',
-            text: `# Result from Gemini Web (${PROVIDER_NAME} / ${LOCKED_ACCOUNT}, mode: ${latest.modeUsed}, model: ${latest.modelUsed || 'default'}, job ${latest.jobId})\n\n${latest.plan}`,
+            text: `# Result from Gemini Web (${PROVIDER_NAME} / ${LOCKED_ACCOUNT}, mode: ${latest.modeUsed}, model: ${latest.modelUsed || 'default'}, job ${latest.jobId})${fallbackNote}\n\n${latest.plan}`,
           },
         ],
       };

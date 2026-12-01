@@ -26,7 +26,7 @@ async function getHeliumWsUrl(cfg) {
       // fall through to clear error or DevToolsActivePort fallback
     }
     throw new Error(
-      `Dedicated agent browser is not running on port ${debugPort}. Launch it with --remote-debugging-port=${debugPort} and a dedicated --user-data-dir.`
+      `Dedicated Helium agent browser is not running on port ${debugPort}. Start the "GeminiHeliumAgent" task or run launch-helium-agent.vbs.`
     );
   }
   const portFile = cfg.browserDevToolsActivePort || cfg.heliumDevToolsActivePort;
@@ -294,11 +294,23 @@ export async function inspectGeminiTab(targetId, responseBaseline = 0, fileAppro
           ['write_file', /\\bwrite (?:a |local )?files?\\b/],
         ];
         const fileButtons = allowedLabels.flatMap(label => approvalButtons.filter(button => buttonLabel(button) === label));
+        const findApprovalCard = (btn) => {
+          const explicit = btn.closest('[role="dialog"], [role="alertdialog"], mat-dialog-container, tool-call-confirmation, mcp-tool-confirmation');
+          if (explicit) return explicit;
+          let node = btn.parentElement;
+          for (let depth = 0; depth < 8 && node && !['BODY', 'HTML', 'MAIN'].includes(node.tagName); depth++) {
+            const t = (node.innerText || '').trim().toLowerCase();
+            if (t.length > 2400) break;
+            if (t.includes(approval.connectorHandle.toLowerCase()) || /\\bjob:[a-f0-9]{16,}\\b/.test(t)) return node;
+            node = node.parentElement;
+          }
+          return btn.parentElement?.parentElement || null;
+        };
         for (const button of fileButtons) {
           if (clicked.has(button) || button.closest('.markdown, user-query')) continue;
-          const dialog = button.closest('[role="dialog"], [role="alertdialog"], mat-dialog-container, tool-call-confirmation, mcp-tool-confirmation') || button.parentElement?.parentElement;
+          const dialog = findApprovalCard(button);
           const text = (dialog?.innerText || '').trim().toLowerCase();
-          if (!text || !text.includes(approval.connectorHandle.toLowerCase())) continue;
+          if (!text || (!text.includes(approval.connectorHandle.toLowerCase()) && !/\\bjob:[a-f0-9]{16,}\\b/.test(text))) continue;
           if (buttonLabel(button) === 'allow all' && /\\ball (?:tools|actions|permissions)\\b/.test(text)) continue;
           const matches = tools.filter(([name, words]) => new RegExp('\\\\b' + name + '\\\\b').test(text) || words.test(text));
           if (matches.length !== 1) continue;
@@ -385,13 +397,15 @@ async function waitForGeminiReady(sessionId, geminiUrl, attempts = 3) {
         const email = emailMatch ? emailMatch[0].toLowerCase() : '';
 
         const editor = __findEditor();
-        if (editor) {
+        const hasPicker = Boolean(__qAll('bard-mode-switcher, [aria-label*="mode picker"], [aria-label*="model picker"]').length);
+        const hydrated = hasPicker && Boolean(email);
+        if (editor && (hydrated || (${i} >= 36 && (Boolean(email) || hasPicker)))) {
           const rect = editor.getBoundingClientRect();
           if (rect.width > 40 && rect.height > 10) {
-            return { status: 'ready', href, email, acctLabel };
+            return { status: 'ready', href, email, acctLabel, hasPicker };
           }
         }
-        return { status: 'loading', href, email };
+        return { status: 'loading', href, email, hasPicker };
       })()`);
 
       if (state?.status === 'network_error') {
@@ -431,8 +445,13 @@ async function clickSendOrEnter(sessionId) {
     ${DEEP_HELPER}
     const buttons = __qAll('button');
     const sendBtn = buttons.find(b => {
+      if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+      const r = b.getBoundingClientRect();
+      if (r.width < 10 || r.height < 10) return false;
+      const style = window.getComputedStyle(b);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') return false;
       const label = (b.getAttribute('aria-label') || b.getAttribute('mattooltip') || b.textContent || '').toLowerCase();
-      return !b.disabled && (label.includes('send message') || ['send', 'send task', 'submit', 'submit task', 'start task', '发送消息', '发送'].includes(label.trim()));
+      return label.includes('send message') || ['send', 'send task', 'submit', 'submit task', 'start task', '发送消息', '发送'].includes(label.trim());
     });
     if (sendBtn) { sendBtn.click(); return true; }
     return false;
@@ -454,22 +473,28 @@ async function verifySendAccepted(sessionId, previousUserQueries = null, taskSta
       const toast = __qAll('[role="alert"], .mat-mdc-snack-bar-label, snack-bar-container')
         .map(el => (el.textContent || '').trim()).filter(Boolean).join(' | ');
       const hasErrorToast = /something went wrong/i.test(toast);
+      const taskConsent = __qAll('[role="dialog"], mat-dialog-container, .cdk-overlay-pane')
+        .some(el => /hand off tasks to gemini/i.test((el.innerText || el.textContent || '')));
       const userQueries = __qAll('user-query, .user-query-container, [data-test-id="user-query"], task-user-query').length;
       const stopBtn = __qAll('button').some(b => {
         const l = (b.getAttribute('aria-label') || b.textContent || '').toLowerCase();
         return /${STOP_LABEL}/.test(l) || (l.trim() === 'stop' && b.closest('input-area-v2, rich-textarea, form'));
       });
-      return { editorLen: editorText.length, hasErrorToast, toast, userQueries, stopBtn, url: location.href };
+      return { editorLen: editorText.length, hasErrorToast, toast, taskConsent, userQueries, stopBtn, url: location.href };
     })()`);
 
-    if (check?.hasErrorToast) {
-      return { accepted: false, reason: check.toast || 'Something went wrong toast' };
+    if (check?.taskConsent) {
+      return { accepted: false, fatal: true, reason: 'Task mode requires accepting Google\'s one-time "Hand off tasks to Gemini" consent dialog in Gemini Web for this account first.' };
     }
+
     const submitted = previousUserQueries === null
       ? check?.userQueries > 0 || check?.stopBtn || (taskStartUrl ? check?.url && check.url !== taskStartUrl : false)
       : check?.userQueries > previousUserQueries || check?.stopBtn;
     if (check && check.editorLen === 0 && submitted) {
       return { accepted: true };
+    }
+    if (check?.hasErrorToast && check.editorLen > 0) {
+      return { accepted: false, reason: check.toast || 'Something went wrong toast' };
     }
   }
   return { accepted: false, reason: 'Prompt was not submitted (no user message or generating indicator detected)' };
@@ -489,9 +514,9 @@ async function selectGeminiModel(sessionId, requestedModel, effort = 'medium') {
   const scriptSrc = fs.readFileSync(PICKER_SCRIPT_FILE, 'utf8');
   await sharedCdp.evalJs(sessionId, scriptSrc);
 
-  // Wait up to 3s for Gemini's model switcher to finish hydrating after the prompt box appears
+  // Wait up to 8s for Gemini's model switcher to finish hydrating after the prompt box appears
   let opened = null;
-  for (let attempt = 0; attempt < 6; attempt++) {
+  for (let attempt = 0; attempt < 16; attempt++) {
     opened = await sharedCdp.evalJs(
       sessionId,
       `window.__agyFindAndOpenModelPicker(${JSON.stringify(wanted)}, ${JSON.stringify(pickBottomMost)}, ${effort === null})`
@@ -516,7 +541,8 @@ async function selectGeminiModel(sessionId, requestedModel, effort = 'medium') {
   if (chosen?.ok) {
     await sleep(450);
     let effortLabel = '';
-    if (normalizedEffort !== null) {
+    const isHydrogenChoice = /everyday help|hydrogen/i.test(String(chosen.label || ''));
+    if (normalizedEffort !== null && (!isHydrogenChoice || normalizedEffort === 'high')) {
       // Ensure the model menu is open (clicking a different model closes it), then select Thinking level (low/medium/high)
       if (!chosen.alreadyChecked) {
         await sharedCdp.evalJs(
@@ -585,7 +611,13 @@ async function activateTaskMode(sessionId) {
   return false;
 }
 
-export async function checkGeminiLimits(account) {
+export function checkGeminiLimits(account) {
+  const run = triggerQueue.then(() => checkGeminiLimitsInternal(account));
+  triggerQueue = run.catch(() => {});
+  return run;
+}
+
+async function checkGeminiLimitsInternal(account) {
   const cfg = loadConfig();
   const acct = cfg.accounts[account];
   if (!acct) throw new Error(`Unknown account: ${account}`);
@@ -595,7 +627,11 @@ export async function checkGeminiLimits(account) {
   const wsUrl = await getHeliumWsUrl(cfg);
   await sharedCdp.ensureConnected(wsUrl);
   const geminiUrl = `https://gemini.google.com/u/${acct.googleUserIndex}/app`;
-  const { targetId } = await sharedCdp.send('Target.createTarget', { url: geminiUrl, background: true });
+  const isDedicatedHeadless = Number(cfg.browserDebugPort || 0) > 0;
+  const { targetId } = await sharedCdp.send('Target.createTarget', { url: geminiUrl, background: !isDedicatedHeadless });
+  if (isDedicatedHeadless) {
+    await sharedCdp.send('Target.activateTarget', { targetId }).catch(() => {});
+  }
   try {
     const { sessionId } = await sharedCdp.send('Target.attachToTarget', { targetId, flatten: true });
     activeTabs.set(targetId, sessionId);
@@ -613,10 +649,10 @@ export async function checkGeminiLimits(account) {
 
     // Open the model dropdown to expose any per-model limits or reset times
     let opened = null;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 16; i++) {
       opened = await sharedCdp.evalJs(sessionId, `window.__agyFindAndOpenModelPicker('highest', true)`);
       if (opened?.status === 'opened' || opened?.status === 'already_selected') break;
-      await sleep(400);
+      await sleep(500);
     }
     await sleep(700);
     const info = await sharedCdp.evalJs(sessionId, `window.__agyReadLimitsAndModels()`);
@@ -692,10 +728,14 @@ async function triggerGeminiPromptInternal({ account, prompt, mode = 'chat', mod
   await sharedCdp.ensureConnected(wsUrl);
 
   const geminiUrl = `https://gemini.google.com/u/${acct.googleUserIndex}/app`;
+  const isDedicatedHeadless = Number(cfg.browserDebugPort || 0) > 0;
   const { targetId } = resume || await sharedCdp.send('Target.createTarget', {
     url: geminiUrl,
-    background: true,
+    background: !isDedicatedHeadless,
   });
+  if (isDedicatedHeadless) {
+    await sharedCdp.send('Target.activateTarget', { targetId }).catch(() => {});
+  }
 
   let keepTab = false;
   try {
@@ -769,7 +809,7 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
   const handle = String(acct.connectorHandle || '').trim();
   let lastSendError = '';
 
-  for (let sendAttempt = 0; sendAttempt < 3; sendAttempt++) {
+  for (let sendAttempt = 0; sendAttempt < 5; sendAttempt++) {
     if (sendAttempt === 0) {
       const focused = await clearAndFocusEditor(sessionId);
       if (!focused) {
@@ -781,12 +821,16 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
         await sleep(500);
         await sharedCdp.send('Input.insertText', { text: handle }, sessionId);
         let attached = false;
-        for (let pickTry = 0; pickTry < 8; pickTry++) {
+        const maxPickTries = modeUsed === 'task' ? 3 : 8;
+        for (let pickTry = 0; pickTry < maxPickTries; pickTry++) {
           await sleep(400);
           attached = await sharedCdp.evalJs(sessionId, `((name) => {
             ${DEEP_HELPER}
             const target = name.toLowerCase();
             const editor = __findEditor();
+            if (editor && __qAll('[data-at-mention-chip="true"]', editor).some(c => (c.innerText || c.textContent || '').toLowerCase().includes(target))) {
+              return true;
+            }
             const eRect = editor ? editor.getBoundingClientRect() : null;
             const inOverlay = __qAll('.cdk-overlay-container [role="option"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container mat-option, .cdk-overlay-container button, [role="listbox"] [role="option"], [role="menu"] [role="menuitem"]');
             const fallback = __qAll('[role="option"], [role="menuitem"], mat-option');
@@ -806,35 +850,41 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
           if (attached) break;
         }
         if (!attached) {
-          return {
-            ok: false,
-            message: `Could not attach connector "@${handle}" in Gemini /u/${acct.googleUserIndex}. Make sure "${handle}" is enabled under Settings > Connected Apps for this account. No prompt was sent.`,
-          };
-        }
-        await sleep(500);
-        await sharedCdp.evalJs(sessionId, `(() => {
-          ${DEEP_HELPER}
-          const editor = __findEditor();
-          if (!editor) return;
-          editor.focus();
-          if (editor.tagName === 'TEXTAREA') {
-            editor.setSelectionRange(editor.value.length, editor.value.length);
-            return;
+          if (modeUsed === 'task' || resume) {
+            // Task mode runs on Google's remote computer; resumed chats already have the connector active in-session
+            await clearAndFocusEditor(sessionId);
+          } else {
+            return {
+              ok: false,
+              message: `Could not attach connector "@${handle}" in Gemini /u/${acct.googleUserIndex}. Make sure "${handle}" is enabled under Settings > Connected Apps for this account. No prompt was sent.`,
+            };
           }
-          const range = document.createRange();
-          range.selectNodeContents(editor);
-          range.collapse(false);
-          const sel = window.getSelection();
-          sel.removeAllRanges();
-          sel.addRange(range);
-        })()`);
-        await sharedCdp.send('Input.insertText', { text: ' ' }, sessionId);
+        } else {
+          await sleep(500);
+          await sharedCdp.evalJs(sessionId, `(() => {
+            ${DEEP_HELPER}
+            const editor = __findEditor();
+            if (!editor) return;
+            editor.focus();
+            if (editor.tagName === 'TEXTAREA') {
+              editor.setSelectionRange(editor.value.length, editor.value.length);
+              return;
+            }
+            const range = document.createRange();
+            range.selectNodeContents(editor);
+            range.collapse(false);
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+          })()`);
+          await sharedCdp.send('Input.insertText', { text: ' ' }, sessionId);
+        }
       }
 
       await sharedCdp.send('Input.insertText', { text: prompt }, sessionId);
       await sleep(500);
     } else {
-      await sleep(2500);
+      await sleep(2500 + sendAttempt * 1000);
       await sharedCdp.evalJs(sessionId, `(() => {
         ${DEEP_HELPER}
         const editor = __findEditor();
@@ -846,6 +896,7 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
     await clickSendOrEnter(sessionId);
     const check = await verifySendAccepted(sessionId, before?.userQueries ?? null, modeUsed === 'task' ? state.href : null);
     if (check.accepted) {
+      await sleep(1500);
       return {
         ok: true,
         targetId,
@@ -857,11 +908,14 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
         verifiedEmail: state.email || 'unknown',
       };
     }
+    if (check.fatal) {
+      return { ok: false, message: check.reason };
+    }
     lastSendError = check.reason || 'Send bounced';
   }
 
   return {
     ok: false,
-    message: `Gemini rejected or bounced the prompt 3 times on /u/${acct.googleUserIndex}: ${lastSendError}`,
+    message: `Gemini rejected or bounced the prompt 5 times on /u/${acct.googleUserIndex}: ${lastSendError}`,
   };
 }

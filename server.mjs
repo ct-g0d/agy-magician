@@ -684,9 +684,10 @@ function callTool(name, args = {}) {
     const parsed = parseJobPrefix(args.subpath);
     if (parsed) {
       const { job, rest } = parsed;
+      job.toolCallCount = (job.toolCallCount || 0) + 1;
       const target = resolveJobPath(job, rest || '.');
       const absolute = DRIVE_PATH.test(rest);
-      const items = listTree(target, absolute ? target : job.folder);
+      const items = listTree(target, absolute ? target : job.folder, 0, absolute ? 0 : 4);
       if (!rest) {
         items.unshift({ path: 'TASK.md', type: 'virtual_file', note: 'Read this first for the Antigravity task instructions.' });
       }
@@ -694,16 +695,13 @@ function callTool(name, args = {}) {
         content: [
           {
             type: 'text',
-            text: JSON.stringify(
-              {
-                jobId: job.jobId,
-                root: path.basename(job.folder),
-                usageHint: `Read files using path "job:${job.jobId}/${absolute ? `${target.replace(/\\/g, '/').replace(/\/$/, '')}/` : ''}<file>"`,
-                items,
-              },
-              null,
-              2
-            ),
+            text: JSON.stringify({
+              jobId: job.jobId,
+              root: absolute ? target.replace(/\\/g, '/') : path.basename(job.folder),
+              totalItems: items.length,
+              usageHint: `Read files using path "job:${job.jobId}/${absolute ? `${target.replace(/\\/g, '/').replace(/\/$/, '')}/` : ''}<file>"`,
+              items,
+            }),
           },
         ],
       };
@@ -731,6 +729,7 @@ function callTool(name, args = {}) {
     const parsed = parseJobPrefix(range.filePath);
     if (parsed) {
       const { job, rest } = parsed;
+      job.toolCallCount = (job.toolCallCount || 0) + 1;
       if (!rest || rest.toUpperCase() === 'TASK.MD') {
         return { content: [{ type: 'text', text: buildTaskBrief(job) }] };
       }
@@ -757,6 +756,7 @@ function callTool(name, args = {}) {
     const jm = rawQuery.match(/^job:([a-z0-9_-]+)\s+(.+)$/i);
     if (jm) {
       const job = getFileJob(jm[1]);
+      job.toolCallCount = (job.toolCallCount || 0) + 1;
       const target = resolveJobPath(job, args.subpath || '.');
       const budget = { entries: 200_000, maxMatches: 5_000, deadline: Date.now() + 15_000 };
       const matches = searchFiles(target, target, jm[2], [], budget);
@@ -844,6 +844,7 @@ function callTool(name, args = {}) {
           !['triggering', 'running'].includes(parsed.job.status)) {
         throw new Error(`Job ${parsed.job.jobId} is read-only. Re-run with allowWrite=true if you want Gemini Web to edit files directly.`);
       }
+      parsed.job.toolCallCount = (parsed.job.toolCallCount || 0) + 1;
       if (!parsed.rest || parsed.rest.toUpperCase() === 'TASK.MD') {
         throw new Error('Cannot overwrite virtual TASK.md.');
       }
@@ -1067,7 +1068,10 @@ async function startNextJob(account) {
 
 async function launchJob(job, resume = null) {
   job.status = 'triggering';
-  job.targetId = null;
+  job.targetId = resume?.targetId || null;
+  job.resumeMeta = resume
+    ? { targetId: resume.targetId, chatUrl: resume.chatUrl, modeUsed: resume.modeUsed, modelUsed: resume.modelUsed }
+    : null;
   try {
     saveJob(job);
     const trig = await triggerGeminiPrompt({
@@ -1133,8 +1137,31 @@ async function finishJob(job, result) {
 async function monitorJob(job) {
   let lastSeenText = '';
   let approvalFirstSeenAt = 0;
+  let nullSnaps = 0;
+  let bouncedSnaps = 0;
   const startedAt = Date.now();
   const timeoutMinutes = job.modeUsed === 'task' ? 30 : 12;
+
+  const canFallbackToHydrogen = () =>
+    job.modeUsed === 'chat' &&
+    !job.continueJobId &&
+    !job.fellBackToHydrogen &&
+    !/^hydrogen$/i.test(String(job.model || '').trim()) &&
+    /neon|deeper analysis/i.test(String(job.modelUsed || ''));
+
+  const fallbackToHydrogen = async (reason) => {
+    log('Falling back from 4 Neon to 4 Hydrogen', { jobId: job.jobId, account: job.account, reason });
+    job.fellBackToHydrogen = true;
+    job.fallbackReason = reason;
+    job.model = 'hydrogen';
+    job.waitingForUser = null;
+    job.status = 'triggering';
+    job.toolCallCount = 0;
+    saveJob(job);
+    await closeGeminiTab(job.account, job.targetId);
+    await launchJob(job);
+  };
+
   await new Promise(resolve => setTimeout(resolve, 8_000));
   while (job.status === 'running' && activeJobs.get(job.account) === job) {
     if (Date.now() - startedAt > timeoutMinutes * 60 * 1000) {
@@ -1147,7 +1174,18 @@ async function monitorJob(job) {
       : null;
     const snap = await inspectGeminiTab(job.targetId, job.responseBaseline, fileApproval);
     if (job.status !== 'running') return;
+    if (!snap) {
+      nullSnaps += 1;
+      if (nullSnaps >= 5) {
+        await finishJob(job, { status: 'failed', error: 'Gemini tab closed or disconnected before replying.' });
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 3_000));
+      continue;
+    }
+    nullSnaps = 0;
     if (snap?.approvedFileTool) {
+      bouncedSnaps = 0;
       log('Approved Gemini bridge file tool', { jobId: job.jobId, tool: snap.approvedFileTool });
       lastSeenText = '';
       approvalFirstSeenAt = 0;
@@ -1156,6 +1194,7 @@ async function monitorJob(job) {
         saveJob(job);
       }
     } else if (snap?.needsUserApproval) {
+      bouncedSnaps = 0;
       lastSeenText = '';
       if (!approvalFirstSeenAt) approvalFirstSeenAt = Date.now();
       const waitedSec = Math.floor((Date.now() - approvalFirstSeenAt) / 1000);
@@ -1180,12 +1219,74 @@ async function monitorJob(job) {
         job.waitingForUser = null;
         saveJob(job);
       }
-      if (snap.hasErrorToast && snap.responseCount === 0) {
-        await finishJob(job, { status: 'failed', error: 'Gemini Web error: ' + (snap.toast || 'Something went wrong') });
+      if (snap.hasErrorToast && snap.responseCount <= (job.responseBaseline || 0)) {
+        const toastMsg = snap.toast || 'Something went wrong';
+        job.toastRetryCount = (job.toastRetryCount || 0) + 1;
+        if (job.toastRetryCount < 5) {
+          if (canFallbackToHydrogen() && job.toastRetryCount >= 2) {
+            await fallbackToHydrogen('Gemini Web error toast on 4 Neon: ' + toastMsg);
+            return;
+          }
+          log('Retrying after Gemini error toast', {
+            jobId: job.jobId,
+            account: job.account,
+            attempt: job.toastRetryCount,
+            maxAttempts: 5,
+            toast: toastMsg,
+          });
+          job.waitingForUser = null;
+          job.status = 'triggering';
+          saveJob(job);
+          await new Promise(resolve => setTimeout(resolve, 2500 + job.toastRetryCount * 1000));
+          if (job.resumeMeta) {
+            await launchJob(job, job.resumeMeta);
+          } else {
+            await closeGeminiTab(job.account, job.targetId);
+            await launchJob(job);
+          }
+          return;
+        }
+        await finishJob(job, { status: 'failed', error: `Gemini Web error after 5 attempts: ${toastMsg}` });
+        return;
+      }
+      if (
+        Date.now() - startedAt > 20_000 &&
+        snap.userQueries === 0 &&
+        snap.responseCount === 0 &&
+        !snap.isGenerating &&
+        /\/app\/?$/i.test(snap.chatUrl || '')
+      ) {
+        bouncedSnaps += 1;
+        if (bouncedSnaps >= 3) {
+          if (canFallbackToHydrogen()) {
+            await fallbackToHydrogen('4 Neon bounced back to home screen');
+            return;
+          }
+          await finishJob(job, { status: 'failed', error: 'Gemini reset back to the home screen without running the prompt.' });
+          return;
+        }
+      } else {
+        bouncedSnaps = 0;
+      }
+      if (
+        canFallbackToHydrogen() &&
+        Date.now() - startedAt > 50_000 &&
+        snap.responseCount <= (job.responseBaseline || 0) &&
+        !(job.toolCallCount > 0)
+      ) {
+        await fallbackToHydrogen('4 Neon stalled >50s without invoking tools or responding');
         return;
       }
       if (!snap.isGenerating && snap.lastResponse) {
         if (snap.lastResponse === lastSeenText) {
+          if (
+            canFallbackToHydrogen() &&
+            !(job.toolCallCount > 0) &&
+            /\b(?:no|don't have|do not have|cannot access|can't access|unavailable|not available)\b.{0,80}(?:read_file|file[- ]?reading|local file|file[- ]?system|workspace tools)/i.test(snap.lastResponse)
+          ) {
+            await fallbackToHydrogen('4 Neon replied without MCP tool access');
+            return;
+          }
           await finishJob(job, { status: 'completed', plan: snap.lastResponse, deliveryMethod: 'direct_chat_capture', chatUrl: snap.chatUrl });
           return;
         }

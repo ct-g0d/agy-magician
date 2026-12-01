@@ -199,15 +199,36 @@ window.__agySelectModelOption = function(wanted, pickBottomMost, desiredEffort) 
 
     let match = null;
     if (pickBottomMost) {
-      // Explicitly prefer "Deeper analysis" / "Code & complex work" / "Neon" (never unavailable Carbon!), else bottom-most enabled option
+      // Strictly prefer Deeper analysis (4 Neon) first, falling back to Everyday help (4 Hydrogen) — never pick 4 Carbon automatically
       match =
         visible.find(el => {
           const full = cleanText(el).toLowerCase();
-          return full.includes('neon') || full.includes('deeper analysis') || full.includes('code & complex') || full.includes('code and complex');
-        }) || visible[visible.length - 1];
+          return full.includes('deeper analysis') || full.includes('neon');
+        }) ||
+        visible.find(el => {
+          const full = cleanText(el).toLowerCase();
+          return full.includes('everyday help') || full.includes('hydrogen');
+        }) ||
+        visible.find(el => {
+          const full = cleanText(el).toLowerCase();
+          return !full.includes('carbon') && !full.includes('code & complex') && !full.includes('code and complex');
+        }) ||
+        visible[0];
     } else if (target === 'neon') {
-      const namesNeon = /(?:^|\()(?:gemini[\d. ]* )?neon\b/i;
-      match = visible.find(el => cleanText(el).split('\n').some(line => namesNeon.test(line.trim())));
+      match = visible.find(el => {
+        const full = cleanText(el).toLowerCase();
+        return full.includes('deeper analysis') || /\bneon\b/.test(full);
+      });
+    } else if (target === 'hydrogen') {
+      match = visible.find(el => {
+        const full = cleanText(el).toLowerCase();
+        return full.includes('everyday help') || /\bhydrogen\b/.test(full);
+      });
+    } else if (target === 'carbon') {
+      match = visible.find(el => {
+        const full = cleanText(el).toLowerCase();
+        return full.includes('code & complex') || full.includes('code and complex') || /\bcarbon\b/.test(full);
+      });
     } else {
       match =
         visible.find(el => (cleanText(el).split('\n')[0] || '').trim().toLowerCase() === target) ||
