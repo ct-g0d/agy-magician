@@ -87,7 +87,7 @@ const TOOLS = [
         effort: {
           type: 'string',
           enum: ['low', 'medium', 'high'],
-          description: 'Chat mode only. Use "medium" (default) for most prompts and "high" for complex work. Task mode uses the model picker without changing effort.',
+          description: 'Chat mode Thinking level under Deeper analysis (4 Neon): "low" (Fast and efficient), "medium" (Balanced depth, default for most tasks), or "high" (Extra thorough, for big/complex tasks). Task mode leaves Thinking level alone.',
         },
         allowWrite: {
           type: 'boolean',

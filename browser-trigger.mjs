@@ -161,7 +161,31 @@ class BrowserCdp {
 const sharedCdp = new BrowserCdp();
 const activeTabs = new Map(); // targetId -> sessionId
 const EDITOR = 'rich-textarea [contenteditable="true"], div.ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], input-area-v2 [contenteditable="true"], input-area-v2 textarea, textarea[aria-label*="prompt" i]';
-const STOP_LABEL = 'stop response|stop generating|stop task';
+const STOP_LABEL = 'stop response|stop generating|stop task|停止回答|停止生成|停止任务';
+const DEEP_HELPER = `
+  const __qAll = (sel, root = document) => {
+    const out = [];
+    const seen = new Set();
+    const walk = (r) => {
+      if (!r) return;
+      try {
+        for (const el of r.querySelectorAll(sel)) {
+          if (!seen.has(el)) { seen.add(el); out.push(el); }
+        }
+      } catch {}
+      const w = document.createTreeWalker(r, NodeFilter.SHOW_ELEMENT);
+      for (let n = w.nextNode(); n; n = w.nextNode()) {
+        if (n.shadowRoot) walk(n.shadowRoot);
+      }
+    };
+    walk(root);
+    return out;
+  };
+  const __findEditor = () => __qAll(${JSON.stringify(EDITOR)}).find(el => {
+    const r = el.getBoundingClientRect();
+    return r.width > 40 && r.height > 10;
+  }) || __qAll(${JSON.stringify(EDITOR)})[0] || null;
+`;
 
 export function isHeliumConnected() {
   return Boolean(sharedCdp.ws && sharedCdp.ws.readyState === WebSocket.OPEN);
@@ -211,28 +235,36 @@ export async function inspectGeminiTab(targetId, responseBaseline = 0, fileAppro
   if (!sessionId) return null;
   try {
     return await sharedCdp.evalJs(sessionId, `(() => {
-      const toast = Array.from(document.querySelectorAll('[role="alert"], .mat-mdc-snack-bar-label, snack-bar-container'))
+      ${DEEP_HELPER}
+      const toast = __qAll('[role="alert"], .mat-mdc-snack-bar-label, snack-bar-container')
         .map(el => (el.textContent || '').trim()).filter(Boolean).join(' | ');
 
-      const stopBtn = Array.from(document.querySelectorAll('button')).find(b => {
+      const isVisible = el => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+
+      const stopBtn = __qAll('button').find(b => {
+        if (!isVisible(b)) return false;
         const l = (b.getAttribute('aria-label') || b.textContent || '').toLowerCase();
         return /${STOP_LABEL}/.test(l) || (l.trim() === 'stop' && b.closest('input-area-v2, rich-textarea, form'));
       });
 
-      const toolBusy = Boolean(
-        document.querySelector('mat-progress-bar, .loading-indicator, [aria-busy="true"]')
-      );
+      const toolBusy = __qAll('mat-progress-bar, .loading-indicator').some(isVisible);
 
-      const allowedLabels = ['always allow', 'allow all', 'allow', 'allow once'];
+      const allowedLabels = ['always allow', 'allow all', 'allow', 'allow once', '始终允许', '全部允许', '允许', '仅允许一次'];
       const buttonLabel = button => (button.getAttribute('aria-label') || button.innerText || button.textContent || '').trim().toLowerCase();
       // Ignore controls that have been disabled or hidden after an approval.
-      const approvalButtons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
+      const approvalButtons = __qAll('button, [role="button"]').filter(b => {
         if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
         const style = window.getComputedStyle(b);
         if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') return false;
         const rect = b.getBoundingClientRect();
         if (rect.width < 20 || rect.height < 10) return false;
-        return [...allowedLabels, 'confirm', 'approve'].includes(buttonLabel(b));
+        return [...allowedLabels, 'confirm', 'approve', '确认', '批准'].includes(buttonLabel(b));
       });
       const approvalBtn = approvalButtons[0];
 
@@ -249,7 +281,7 @@ export async function inspectGeminiTab(targetId, responseBaseline = 0, fileAppro
         const fileButtons = allowedLabels.flatMap(label => approvalButtons.filter(button => buttonLabel(button) === label));
         for (const button of fileButtons) {
           if (clicked.has(button) || button.closest('.markdown, user-query')) continue;
-          const dialog = button.closest('[role="dialog"], [role="alertdialog"], mat-dialog-container, tool-call-confirmation, mcp-tool-confirmation');
+          const dialog = button.closest('[role="dialog"], [role="alertdialog"], mat-dialog-container, tool-call-confirmation, mcp-tool-confirmation') || button.parentElement?.parentElement;
           const text = (dialog?.innerText || '').trim().toLowerCase();
           if (!text || !text.includes(approval.connectorHandle.toLowerCase())) continue;
           if (buttonLabel(button) === 'allow all' && /\\ball (?:tools|actions|permissions)\\b/.test(text)) continue;
@@ -266,14 +298,30 @@ export async function inspectGeminiTab(targetId, responseBaseline = 0, fileAppro
         }
       }
 
-      // Extract clean markdown content from model responses (excluding collapsed "Show thinking" headers)
-      const containers = Array.from(document.querySelectorAll('model-response .markdown, model-response message-content, .model-response-text, task-response .markdown, task-response message-content, [data-test-id="task-response"] .markdown'));
-      const texts = containers
-        .map(el => (el.innerText || el.textContent || '').trim())
-        .filter(Boolean);
+      // Extract clean markdown content from model responses (piercing Shadow DOM on each response host)
+      const responseHosts = __qAll('model-response, task-response, [data-test-id="task-response"]');
+      const texts = [];
+      for (const host of responseHosts) {
+        const inner = __qAll('.markdown, message-content, .model-response-text', host.shadowRoot || host)
+          .filter(el => !el.closest('model-thoughts, .thoughts-container, [data-test-id="thoughts"]'));
+        const leaf = inner.filter(el => !inner.some(other => other !== el && el.contains(other)));
+        const txt = (leaf.length ? leaf : inner)
+          .map(el => (el.innerText || el.textContent || '').trim())
+          .filter(Boolean)
+          .join('\\n')
+          .trim();
+        if (txt) texts.push(txt);
+      }
+      if (!texts.length) {
+        for (const el of __qAll('.markdown, message-content, .model-response-text')) {
+          if (el.closest('user-query, model-thoughts, .thoughts-container')) continue;
+          const t = (el.innerText || el.textContent || '').trim();
+          if (t) texts.push(t);
+        }
+      }
 
       // Handle occasional A/B "Which response is more helpful?" split: Choice A is first substantial block
-      const hasABChoice = Array.from(document.querySelectorAll('button')).some(b =>
+      const hasABChoice = __qAll('button').some(b =>
         (b.textContent || '').toLowerCase().includes('this response is more helpful')
       );
 
@@ -288,7 +336,7 @@ export async function inspectGeminiTab(targetId, responseBaseline = 0, fileAppro
         approvedFileTool,
         approvalLabel: approvalBtn ? buttonLabel(approvalBtn) : '',
         responseCount: responses.length,
-        userQueries: document.querySelectorAll('user-query, .user-query-container, [data-test-id="user-query"]').length,
+        userQueries: __qAll('user-query, .user-query-container, [data-test-id="user-query"]').length,
         chatUrl: location.origin === 'https://gemini.google.com' ? location.href : null,
         lastResponse,
         hasABChoice,
@@ -308,6 +356,7 @@ async function waitForGeminiReady(sessionId, geminiUrl, attempts = 3) {
 
     for (let i = 0; i < 45; i++) {
       const state = await sharedCdp.evalJs(sessionId, `(() => {
+        ${DEEP_HELPER}
         const href = location.href || '';
         if (href.startsWith('chrome-error://') || href.includes('chromewebdata')) {
           return { status: 'network_error', href };
@@ -315,12 +364,12 @@ async function waitForGeminiReady(sessionId, geminiUrl, attempts = 3) {
         if (href.includes('accounts.google.com') || href.includes('ServiceLogin')) {
           return { status: 'needs_login', href };
         }
-        const acctBtn = document.querySelector('a[aria-label*="Google Account"], button[aria-label*="Google Account"], a[aria-label*="Google 账号"], button[aria-label*="Google 账号"], a[aria-label*="Google 帐号"], button[aria-label*="Google 帐号"]');
+        const acctBtn = __qAll('a[aria-label*="Google Account"], button[aria-label*="Google Account"], a[aria-label*="Google 账号"], button[aria-label*="Google 账号"], a[aria-label*="Google 帐号"], button[aria-label*="Google 帐号"]')[0];
         const acctLabel = acctBtn ? (acctBtn.getAttribute('aria-label') || '') : '';
         const emailMatch = acctLabel.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/);
         const email = emailMatch ? emailMatch[0].toLowerCase() : '';
 
-        const editor = document.querySelector(${JSON.stringify(EDITOR)});
+        const editor = __findEditor();
         if (editor) {
           const rect = editor.getBoundingClientRect();
           if (rect.width > 40 && rect.height > 10) {
@@ -345,7 +394,8 @@ async function waitForGeminiReady(sessionId, geminiUrl, attempts = 3) {
 
 async function clearAndFocusEditor(sessionId) {
   return await sharedCdp.evalJs(sessionId, `(() => {
-    const editor = document.querySelector(${JSON.stringify(EDITOR)});
+    ${DEEP_HELPER}
+    const editor = __findEditor();
     if (!editor) return false;
     editor.focus();
     if (editor.tagName === 'TEXTAREA') editor.select();
@@ -363,10 +413,11 @@ async function clearAndFocusEditor(sessionId) {
 
 async function clickSendOrEnter(sessionId) {
   const clickedSend = await sharedCdp.evalJs(sessionId, `(() => {
-    const buttons = Array.from(document.querySelectorAll('button'));
+    ${DEEP_HELPER}
+    const buttons = __qAll('button');
     const sendBtn = buttons.find(b => {
       const label = (b.getAttribute('aria-label') || b.getAttribute('mattooltip') || b.textContent || '').toLowerCase();
-      return !b.disabled && (label.includes('send message') || ['send', 'send task', 'submit', 'submit task', 'start task'].includes(label.trim()));
+      return !b.disabled && (label.includes('send message') || ['send', 'send task', 'submit', 'submit task', 'start task', '发送消息', '发送'].includes(label.trim()));
     });
     if (sendBtn) { sendBtn.click(); return true; }
     return false;
@@ -382,13 +433,14 @@ async function verifySendAccepted(sessionId, previousUserQueries = null, taskSta
   for (let i = 0; i < 14; i++) {
     await sleep(500);
     const check = await sharedCdp.evalJs(sessionId, `(() => {
-      const editor = document.querySelector(${JSON.stringify(EDITOR)});
+      ${DEEP_HELPER}
+      const editor = __findEditor();
       const editorText = (editor?.value ?? editor?.innerText ?? editor?.textContent ?? '').trim();
-      const toast = Array.from(document.querySelectorAll('[role="alert"], .mat-mdc-snack-bar-label, snack-bar-container'))
+      const toast = __qAll('[role="alert"], .mat-mdc-snack-bar-label, snack-bar-container')
         .map(el => (el.textContent || '').trim()).filter(Boolean).join(' | ');
       const hasErrorToast = /something went wrong/i.test(toast);
-      const userQueries = document.querySelectorAll('user-query, .user-query-container, [data-test-id="user-query"], task-user-query').length;
-      const stopBtn = Array.from(document.querySelectorAll('button')).some(b => {
+      const userQueries = __qAll('user-query, .user-query-container, [data-test-id="user-query"], task-user-query').length;
+      const stopBtn = __qAll('button').some(b => {
         const l = (b.getAttribute('aria-label') || b.textContent || '').toLowerCase();
         return /${STOP_LABEL}/.test(l) || (l.trim() === 'stop' && b.closest('input-area-v2, rich-textarea, form'));
       });
@@ -399,13 +451,13 @@ async function verifySendAccepted(sessionId, previousUserQueries = null, taskSta
       return { accepted: false, reason: check.toast || 'Something went wrong toast' };
     }
     const submitted = previousUserQueries === null
-      ? check?.userQueries > 0 || check?.stopBtn || (taskStartUrl ? check?.url && check.url !== taskStartUrl : i >= 4)
+      ? check?.userQueries > 0 || check?.stopBtn || (taskStartUrl ? check?.url && check.url !== taskStartUrl : false)
       : check?.userQueries > previousUserQueries || check?.stopBtn;
     if (check && check.editorLen === 0 && submitted) {
       return { accepted: true };
     }
   }
-  return { accepted: false, reason: 'Prompt remained in input box after clicking Send' };
+  return { accepted: false, reason: 'Prompt was not submitted (no user message or generating indicator detected)' };
 }
 
 const PICKER_SCRIPT_FILE = path.join(__dirname, 'picker-script.js');
@@ -447,10 +499,38 @@ async function selectGeminiModel(sessionId, requestedModel, effort = 'medium') {
   );
 
   if (chosen?.ok) {
-    await sleep(500);
+    await sleep(450);
+    let effortLabel = '';
+    if (normalizedEffort !== null) {
+      // Ensure the model menu is open (clicking a different model closes it), then select Thinking level (low/medium/high)
+      if (!chosen.alreadyChecked) {
+        await sharedCdp.evalJs(
+          sessionId,
+          `window.__agyFindAndOpenModelPicker(${JSON.stringify(wanted)}, ${JSON.stringify(pickBottomMost)}, false)`
+        );
+        await sleep(500);
+      }
+      let effRes = await sharedCdp.evalJs(sessionId, `window.__agySelectThinkingLevel(${JSON.stringify(normalizedEffort)})`);
+      if (effRes?.needsRetry) {
+        await sleep(400);
+        effRes = await sharedCdp.evalJs(sessionId, `window.__agySelectThinkingLevel(${JSON.stringify(normalizedEffort)})`);
+      }
+      if (effRes?.ok) {
+        effortLabel = ` (${effRes.effort})`;
+        await sleep(300);
+      }
+      // Close menu if it stayed open
+      await sharedCdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, sessionId);
+      await sharedCdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, sessionId);
+      await sleep(250);
+    } else if (chosen.alreadyChecked) {
+      await sharedCdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, sessionId);
+      await sharedCdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, sessionId);
+      await sleep(250);
+    }
     return chosen.availableLabels
-      ? `${chosen.label} (from: ${chosen.availableLabels.join(' | ')})`
-      : (chosen.label || wanted);
+      ? `${chosen.label}${effortLabel} (from: ${chosen.availableLabels.join(' | ')})`
+      : `${chosen.label || wanted}${effortLabel}`;
   }
 
   await sharedCdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, sessionId);
@@ -461,14 +541,15 @@ async function selectGeminiModel(sessionId, requestedModel, effort = 'medium') {
 
 async function activateTaskMode(sessionId) {
   const control = `((click) => {
-    const editor = document.querySelector(${JSON.stringify(EDITOR)});
+    ${DEEP_HELPER}
+    const editor = __findEditor();
     if (!editor) return false;
     const rect = editor.getBoundingClientRect();
-    const candidates = Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"], [role="button"]'));
+    const candidates = __qAll('button, [role="tab"], [role="radio"], [role="button"]');
     const task = candidates.find(el => {
       if (el.disabled || el.getAttribute('aria-disabled') === 'true' || el.closest('nav, aside, [role="navigation"]')) return false;
       const box = el.getBoundingClientRect();
-      if (!box.width || !box.height || Math.abs(box.top - rect.bottom) > 180) return false;
+      if (!box.width || !box.height || Math.abs(box.top - rect.bottom) > 220) return false;
       const labels = [el.getAttribute('aria-label'), el.innerText, el.textContent];
       return labels.some(label => /^(task|task mode|switch to task mode)$/i.test(label?.trim()));
     });
@@ -666,8 +747,8 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
     ? 'neon'
     : requestedModel || String(acct.defaultModel || '').trim();
   const modelUsed = resume ? resume.modelUsed : await selectGeminiModel(sessionId, effectiveModel, modeUsed === 'task' ? null : effort);
-  if (!resume && modeUsed === 'task' && (!modelUsed || modelUsed.startsWith('default ('))) {
-    return { ok: false, message: `Could not select the Task model ${effectiveModel}. No prompt was sent.` };
+  if (!resume && effectiveModel && (!modelUsed || modelUsed.startsWith('default ('))) {
+    return { ok: false, message: `Could not select model "${effectiveModel}" (${modelUsed || 'picker failed'}). No prompt was sent.` };
   }
 
   const handle = String(acct.connectorHandle || '').trim();
@@ -681,41 +762,53 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
       }
 
       if (handle) {
-        await sharedCdp.send('Input.insertText', { text: `@${handle}` }, sessionId);
-        await sleep(900);
-        const attached = await sharedCdp.evalJs(sessionId, `((name) => {
-          const target = name.toLowerCase();
-          const items = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], mat-option, li, button'));
-          const match = items.find(el => {
-            const rect = el.getBoundingClientRect();
-            if (rect.width < 20 || rect.height < 10) return false;
-            const txt = (el.textContent || '').trim().toLowerCase();
-            return txt.includes(target);
-          });
-          if (match) { match.click(); return true; }
-          return false;
-        })(${JSON.stringify(handle)})`);
-        if (!attached) {
-          await clearAndFocusEditor(sessionId);
-        } else {
-          await sleep(500);
-          await sharedCdp.evalJs(sessionId, `(() => {
-            const editor = document.querySelector(${JSON.stringify(EDITOR)});
-            if (!editor) return;
-            editor.focus();
-            if (editor.tagName === 'TEXTAREA') {
-              editor.setSelectionRange(editor.value.length, editor.value.length);
-              return;
-            }
-            const range = document.createRange();
-            range.selectNodeContents(editor);
-            range.collapse(false);
-            const sel = window.getSelection();
-            sel.removeAllRanges();
-            sel.addRange(range);
-          })()`);
-          await sharedCdp.send('Input.insertText', { text: ' ' }, sessionId);
+        await sharedCdp.send('Input.insertText', { text: '@' }, sessionId);
+        await sleep(450);
+        await sharedCdp.send('Input.insertText', { text: handle }, sessionId);
+        let attached = false;
+        for (let pickTry = 0; pickTry < 8; pickTry++) {
+          await sleep(400);
+          attached = await sharedCdp.evalJs(sessionId, `((name) => {
+            ${DEEP_HELPER}
+            const target = name.toLowerCase();
+            const items = __qAll('[role="option"], [role="menuitem"], mat-option, li, button, [role="button"], .cdk-overlay-container *');
+            const match = items.find(el => {
+              if (el.closest('user-query, model-response, nav, aside')) return false;
+              const rect = el.getBoundingClientRect();
+              if (rect.width < 20 || rect.height < 14 || rect.height > 120) return false;
+              const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+              if (!txt || txt.length > 140) return false;
+              return txt.includes(target) && !Array.from(el.children).some(ch => (ch.innerText || '').toLowerCase().includes(target) && ch.getBoundingClientRect().height >= 14);
+            });
+            if (match) { match.click(); return true; }
+            return false;
+          })(${JSON.stringify(handle)})`);
+          if (attached) break;
         }
+        if (!attached) {
+          return {
+            ok: false,
+            message: `Could not attach connector "@${handle}" in Gemini /u/${acct.googleUserIndex}. Make sure "${handle}" is enabled under Settings > Connected Apps for this account. No prompt was sent.`,
+          };
+        }
+        await sleep(500);
+        await sharedCdp.evalJs(sessionId, `(() => {
+          ${DEEP_HELPER}
+          const editor = __findEditor();
+          if (!editor) return;
+          editor.focus();
+          if (editor.tagName === 'TEXTAREA') {
+            editor.setSelectionRange(editor.value.length, editor.value.length);
+            return;
+          }
+          const range = document.createRange();
+          range.selectNodeContents(editor);
+          range.collapse(false);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        })()`);
+        await sharedCdp.send('Input.insertText', { text: ' ' }, sessionId);
       }
 
       await sharedCdp.send('Input.insertText', { text: prompt }, sessionId);
@@ -723,7 +816,8 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
     } else {
       await sleep(2500);
       await sharedCdp.evalJs(sessionId, `(() => {
-        const editor = document.querySelector(${JSON.stringify(EDITOR)});
+        ${DEEP_HELPER}
+        const editor = __findEditor();
         if (editor) editor.focus();
       })()`);
       await sleep(300);

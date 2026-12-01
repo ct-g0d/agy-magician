@@ -1,7 +1,7 @@
 ---
 name: anti-gemini-magician
 description: >-
-  Anti-Gemini Magician bridges a coding agent provider to its own locked
+  Anti-Gemini Magician bridges this Antigravity provider to its own locked
   Gemini Web account (gemini.google.com) via the gemini-web-bridge MCP tools.
   Trigger whenever the user says "antigemini", "antigemini magician",
   "anti-gemini magician", "gemini magician", "magician", or "gemini bridge".
@@ -9,35 +9,32 @@ description: >-
 
 # Anti-Gemini Magician
 
-Each agent provider is hard-locked to **its own** matching Google account on `gemini.google.com` through the `gemini-web-bridge` MCP server (`plan_with_my_gemini`, `check_gemini_job`, `check_gemini_limits`).
+Each Antigravity provider in T3 Code is hard-locked to **its own** matching Google account on `gemini.google.com` through the `gemini-web-bridge` MCP server (`plan_with_my_gemini`, `check_gemini_job`, `check_gemini_limits`).
 
-## 1. Know Your Own Provider Name
-- Your exact provider identity is printed directly inside your `plan_with_my_gemini` and `check_gemini_limits` tool descriptions.
-- `check_gemini_limits` reports the locked provider, available Gemini Web models, and visible remaining usage or reset times without submitting a prompt. If Gemini does not show a value, report it as unknown.
+## 1. Know Your Own Provider Identity
+- Your exact provider name and locked account are printed inside your `plan_with_my_gemini` and `check_gemini_limits` tool descriptions.
+- `check_gemini_limits` inspects your locked Gemini Web page without sending a prompt and reports available models plus any visible quota or reset notice (if none is visible, report it as unknown).
 
 ## 2. Protected Account Confirmation Rule (`requireExplicitApproval`)
 - If your locked account is marked `requireExplicitApproval: true` in `accounts.json`:
-  - Check whether the user **already explicitly stated** to use your account for this task.
-  - If not, ask immediately before starting work or checking limits.
-  - If the user declines or the question times out, continue without using that Gemini Web account.
-  - Pass `userApproved: true` to `plan_with_my_gemini` or `check_gemini_limits` only after explicit user confirmation.
+  - If the user did **not** explicitly say to use your account for this task, ask immediately before calling `plan_with_my_gemini` or `check_gemini_limits`.
+  - If the user declines or does not answer, skip Gemini Web and continue without it.
+  - Pass `userApproved: true` only after explicit approval for your account and this task.
 
-## 3. Model, Effort & Mode Rules
-- **Model:** Leave `model` omitted unless the user asks for a specific model. Task mode selects **Gemini 4 Neon**. Chat mode uses `"highest"`.
-- **Effort (`effort`):**
-  - In **Chat** mode, use `effort: "medium"` by default or `"high"` for complex work.
-  - For Gemini's remote computer, use `mode: "task"`. Send the actual task prompt and omit `effort`; the bridge leaves that control alone in Task mode.
-- **File access (`allowWrite` & `remote`):**
-  - Direct Gemini chats can list local drives and read or write using absolute paths such as `D:/Projects/notes.txt`. OS permissions and bridge credential-folder protections apply.
-  - Delegated jobs can read across local drives. Enable `allowWrite: true` for jobs that need edits. Use `job:<jobId>/D:/Projects/notes.txt` for reads or writes outside the project. Follow the job's `TASK.md` for examples.
-  - If running remotely or unattended (user is away), pass **`remote: true`** so the bridge stays strictly in read-only plan-only mode.
+## 3. Model, Effort & Connector Rules
+- **Model:** Always use **Neon** (`Deeper analysis` / `4 Neon` in Chat mode via default `"highest"`, and `Neon` in Task mode) unless the user explicitly asks for another model. Leave `model` omitted so the bridge selects it automatically (skipping locked/unavailable models like `4 Carbon`).
+- **Effort (`effort` — Thinking level submenu):**
+  - **Chat mode (`mode: "chat"`):** Pass `effort: "medium"` (`Balanced depth`, default for normal tasks), `effort: "high"` (`Extra thorough`, for big/complex tasks), or `effort: "low"` (`Fast and efficient`). The bridge opens the **Thinking level** submenu inside the model picker and selects the matching option automatically.
+  - **Task mode (`mode: "task"`):** Omit `effort` (uses Google's remote computer with Neon).
+- **Verify execution:** After calling `plan_with_my_gemini`, check the returned header/metadata (`modelUsed`, `modeUsed`). The bridge aborts instead of silently sending if Neon or `@AGY Magician` fails to attach — if it reports a model-picker or `@AGY Magician` attachment failure, surface that error directly instead of pretending it worked.
 
-## 4. Bridge Permission Prompts
-- In Gemini Chat and Task mode, the bridge handles recognized **AGY Magician** file tool prompts (`list_files`, `read_file`, `search_files`, plus `write_file` only when the current attended job has `allowWrite: true`).
-- Leave unrelated connected-app permissions, sign-ins, and external action confirmations pending. For an unresolved Chat write approval, the bridge falls back to read-only after `approvalTimeoutSeconds` (default 35s).
+## 4. File Access & Approval Rules
+- **Local files:** Direct Gemini chats and delegated jobs can list, read, search (both filenames and contents), and write across local drives (except protected credential folders). Pass `allowWrite: true` only when the job should edit files.
+- **Automatic in-chat approvals (delegated jobs):** Inside delegated Gemini tabs, the bridge automatically clicks **Always allow** (or **Allow all** / **Allow**) on recognized `@AGY Magician` prompts for `list_files`, `read_file`, `search_files` (plus `write_file` when `allowWrite: true`). Unrelated apps or external actions are never auto-clicked.
+- **Remote / unattended failsafe:** If the user is away or running remotely, pass `remote: true` so the bridge stays strictly read-only. In attended Chat mode, unresolved write prompts fall back to read-only after `approvalTimeoutSeconds` (default 35s).
+- **Never take over the user's mouse/desktop:** Do **not** use desktop/computer-use automation to click your Chromium browser dialogs. your Chromium browser only asks to click **Allow** on its native remote-debugging prompt once per bridge process / reboot; once connected, new tabs reuse the same connection without prompting again. If your Chromium browser prompts, ask the user to click **Allow** once in your Chromium browser and retry.
 
-## 5. Continue a Chat or Start Fresh
-- For a small follow-up to the same job, pass its most recent `job_id` as `continue_job_id` with the same project folder. The bridge keeps the existing chat, model, and mode.
-- For a new task or an unrelated subtask, omit `continue_job_id`, even if it uses the same folder. The bridge closes the previous tab (or clicks top-left **New chat** if closing fails) and begins a fresh chat.
-- The most recently finished chat for the account is available for up to 30 minutes while idle.
-- For Task mode or other long runs, use `wait: false` and poll `check_gemini_job(job_id)`.
+## 5. Follow-Ups vs. Fresh Chats
+- **Small follow-up to the same job:** Pass the latest `job_id` as `continue_job_id` with the same `folder` to stay in that open Gemini chat (kept open up to 30 minutes while idle).
+- **New or unrelated task:** Omit `continue_job_id` — the bridge closes the previous tab (or clicks top-left **New chat** if closing fails) so old context never leaks.
+- **Long runs / Task mode:** Pass `wait: false` and poll with `check_gemini_job(job_id)`.

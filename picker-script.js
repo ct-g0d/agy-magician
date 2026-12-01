@@ -34,7 +34,9 @@ window.__agyFindAndOpenModelPicker = function(wanted, pickBottomMost, taskMode =
   const all = queryAllDeep(document.body);
   const editor = all.find(el => {
     const t = el.tagName.toLowerCase();
-    return t === 'rich-textarea' || t === 'input-area-v2' || el.getAttribute('contenteditable') === 'true';
+    if (!(t === 'rich-textarea' || t === 'input-area-v2' || el.getAttribute('contenteditable') === 'true')) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 40 && r.height > 10;
   });
   const editorRect = editor ? editor.getBoundingClientRect() : null;
 
@@ -43,27 +45,37 @@ window.__agyFindAndOpenModelPicker = function(wanted, pickBottomMost, taskMode =
     'neon', 'hydrogen', 'carbon', 'argon', 'pro', 'thinking', 'fast', 'gemini',
   ];
 
-  const picker = all.find(el => {
-    const t = el.tagName.toLowerCase();
-    const role = (el.getAttribute('role') || '').toLowerCase();
-    if (t !== 'button' && role !== 'button') return false;
-    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
-    const r = el.getBoundingClientRect();
-    if (r.width < 24 || r.height < 16 || r.width > 340 || r.height > 72) return false;
-    if (el.closest('nav, aside, [role="navigation"], model-response, user-query')) return false;
-    if (editorRect && !taskMode) {
-      if (r.left < editorRect.left - 80) return false;
-      if (Math.abs(r.top - editorRect.bottom) > 220 && Math.abs(r.bottom - editorRect.top) > 220) return false;
-    }
-    const txt = cleanText(el).toLowerCase();
-    const aria = (el.getAttribute('aria-label') || '').toLowerCase();
-    if ((!txt && !aria.includes('model')) || txt.length > 44) return false;
-    if (['chat', 'task', 'tasks', 'task mode', 'new', 'send', 'submit', 'dictate'].includes(txt)) return false;
-    if (aria.includes('upload') || aria.includes('tools') || aria.includes('dictate') || aria.includes('send')) return false;
-    if (el.closest('bard-mode-switcher')) return true;
-    if (aria.includes('model') || (!taskMode && aria.includes('mode'))) return true;
-    return known.some(k => txt === k || txt.startsWith(k + ' '));
-  });
+  const picker =
+    all.find(el => {
+      const t = el.tagName.toLowerCase();
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      if (t !== 'button' && role !== 'button') return false;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 24 || r.height < 16 || r.width > 340 || r.height > 72) return false;
+      const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+      return Boolean(el.closest('bard-mode-switcher')) || aria.includes('mode picker') || aria.includes('model picker');
+    }) ||
+    all.find(el => {
+      const t = el.tagName.toLowerCase();
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      if (t !== 'button' && role !== 'button') return false;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 24 || r.height < 16 || r.width > 340 || r.height > 72) return false;
+      if (el.closest('nav, aside, [role="navigation"], model-response, user-query')) return false;
+      if (editorRect && !taskMode) {
+        if (r.left < editorRect.left - 80) return false;
+        if (Math.abs(r.top - editorRect.bottom) > 220 && Math.abs(r.bottom - editorRect.top) > 220) return false;
+      }
+      const txt = cleanText(el).toLowerCase();
+      const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+      if ((!txt && !aria.includes('model')) || txt.length > 44) return false;
+      if (['chat', 'task', 'tasks', 'task mode', 'new', 'send', 'submit', 'dictate'].includes(txt)) return false;
+      if (aria.includes('upload') || aria.includes('tools') || aria.includes('dictate') || aria.includes('send')) return false;
+      if (aria.includes('model') || (!taskMode && aria.includes('mode'))) return true;
+      return known.some(k => txt === k || txt.startsWith(k + ' '));
+    });
 
   if (!picker) {
     return { status: 'no_picker' };
@@ -101,14 +113,31 @@ window.__agySelectModelOption = function(wanted, pickBottomMost, desiredEffort) 
       .trim();
   }
 
+  function queryAllDeep(root, results = []) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    let node = walker.nextNode();
+    while (node) {
+      results.push(node);
+      if (node.shadowRoot) queryAllDeep(node.shadowRoot, results);
+      node = walker.nextNode();
+    }
+    return results;
+  }
+
   const overlayRoots = Array.from(
     document.querySelectorAll('.cdk-overlay-container, [role="menu"], [role="listbox"], .mat-mdc-menu-panel')
   );
 
   for (const root of overlayRoots) {
-    const items = Array.from(
-      root.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], mat-option, button, [role="button"]')
-    );
+    const items = queryAllDeep(root).filter(el => {
+      const tag = el.tagName.toLowerCase();
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      return (
+        tag === 'button' ||
+        tag === 'mat-option' ||
+        ['menuitem', 'menuitemradio', 'option', 'button', 'radio', 'tab'].includes(role)
+      );
+    });
     const seen = new Set();
     const visible = items.filter(el => {
       if (seen.has(el)) return false;
@@ -143,25 +172,38 @@ window.__agySelectModelOption = function(wanted, pickBottomMost, desiredEffort) 
 
     if (visible.length === 0) continue;
 
-    // Click the requested Thinking level ("medium" for most tasks, "high" for big tasks) if visible in the overlay!
-    const effortBtn = desiredEffort !== null && items.find(el => {
-      const r = el.getBoundingClientRect();
-      if (r.width < 20 || r.height < 14 || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
-      return cleanText(el).trim().toLowerCase() === effortTarget;
+    // Find Thinking level effort option (handles both inline pills and submenu items like "Medium\nBalanced depth")
+    const findEffortEl = () => items.find(el => {
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+      const firstLine = (cleanText(el).split('\n')[0] || '').trim().toLowerCase();
+      const aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
+      return firstLine === effortTarget || aria === effortTarget || aria.startsWith(effortTarget + ' ');
     });
+    const effortBtn = desiredEffort !== null ? findEffortEl() : null;
     if (effortBtn) {
-      try { effortBtn.click(); } catch {}
+      const er = effortBtn.getBoundingClientRect();
+      if (er.width < 10 || er.height < 10) {
+        // Expand "Thinking level" submenu item first if effort items are collapsed/hidden
+        const thinkingTrigger = items.find(el => (cleanText(el).split('\n')[0] || '').trim().toLowerCase().startsWith('thinking level'));
+        if (thinkingTrigger) {
+          try {
+            thinkingTrigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+            thinkingTrigger.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+            thinkingTrigger.click();
+          } catch {}
+        }
+      }
     }
 
     const availableLabels = visible.map(el => (cleanText(el).split('\n')[0] || '').trim());
 
     let match = null;
     if (pickBottomMost) {
-      // Explicitly prefer "Code & complex work" / "Code and complex work" / "Neon" (never unavailable Carbon!), else bottom-most enabled option
+      // Explicitly prefer "Deeper analysis" / "Code & complex work" / "Neon" (never unavailable Carbon!), else bottom-most enabled option
       match =
         visible.find(el => {
-          const t = (cleanText(el).split('\n')[0] || '').trim().toLowerCase();
-          return t.includes('code & complex') || t.includes('code and complex') || t.includes('neon');
+          const full = cleanText(el).toLowerCase();
+          return full.includes('neon') || full.includes('deeper analysis') || full.includes('code & complex') || full.includes('code and complex');
         }) || visible[visible.length - 1];
     } else if (target === 'neon') {
       const namesNeon = /(?:^|\()(?:gemini[\d. ]* )?neon\b/i;
@@ -173,13 +215,88 @@ window.__agySelectModelOption = function(wanted, pickBottomMost, desiredEffort) 
     }
 
     if (match) {
-      match.click();
+      const alreadyChecked =
+        match.getAttribute('aria-checked') === 'true' ||
+        match.getAttribute('aria-selected') === 'true' ||
+        Boolean(match.querySelector('[aria-label="Selected"]'));
+      if (!alreadyChecked) {
+        match.click();
+      }
       const label = (cleanText(match).split('\n')[0] || '').trim();
-      const effortTag = effortBtn ? ` (${effortTarget})` : '';
-      return { ok: true, label: `${label}${effortTag}`, availableLabels };
+      return { ok: true, label, alreadyChecked, availableLabels };
     }
   }
   return { ok: false, overlayCount: overlayRoots.length };
+};
+
+window.__agySelectThinkingLevel = function(desiredEffort) {
+  const effortTarget = ['low', 'medium', 'high'].includes(String(desiredEffort || '').toLowerCase())
+    ? String(desiredEffort).toLowerCase()
+    : 'medium';
+
+  function queryAllDeep(root, results = []) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    let node = walker.nextNode();
+    while (node) {
+      results.push(node);
+      if (node.shadowRoot) queryAllDeep(node.shadowRoot, results);
+      node = walker.nextNode();
+    }
+    return results;
+  }
+
+  function cleanText(el) {
+    let out = '';
+    for (const child of el.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) out += ' ' + (child.textContent || '');
+      else if (child.nodeType === Node.ELEMENT_NODE) {
+        const tag = child.tagName.toLowerCase();
+        const cls = String(child.className || '').toLowerCase();
+        if (tag === 'svg' || tag === 'mat-icon' || cls.includes('material-icon') || cls.includes('google-symbols') || cls.includes('material-symbols')) continue;
+        out += '\n' + cleanText(child);
+      }
+    }
+    return out.replace(/[ \t]+/g, ' ').replace(/\n+/g, '\n').trim();
+  }
+
+  const overlayRoots = Array.from(
+    document.querySelectorAll('.cdk-overlay-container, [role="menu"], [role="listbox"], .mat-mdc-menu-panel')
+  );
+  for (const root of overlayRoots) {
+    const items = queryAllDeep(root).filter(el => {
+      const tag = el.tagName.toLowerCase();
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      return tag === 'button' || tag === 'gem-menu-item' || ['menuitem', 'menuitemradio', 'option', 'button', 'radio'].includes(role);
+    });
+    const effortBtn = items.find(el => {
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+      const firstLine = (cleanText(el).split('\n')[0] || '').trim().toLowerCase();
+      const aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
+      return firstLine === effortTarget || aria === effortTarget || aria.startsWith(effortTarget + ' ');
+    });
+    if (effortBtn) {
+      const r = effortBtn.getBoundingClientRect();
+      if (r.width < 10 || r.height < 10) {
+        const trigger = items.find(el => (cleanText(el).split('\n')[0] || '').trim().toLowerCase().startsWith('thinking level'));
+        if (trigger) {
+          trigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+          trigger.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+          trigger.click();
+        }
+        return { ok: false, needsRetry: true };
+      }
+      effortBtn.click();
+      return { ok: true, effort: effortTarget };
+    }
+    const trigger = items.find(el => (cleanText(el).split('\n')[0] || '').trim().toLowerCase().startsWith('thinking level'));
+    if (trigger) {
+      trigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+      trigger.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      trigger.click();
+      return { ok: false, needsRetry: true };
+    }
+  }
+  return { ok: false, needsRetry: false };
 };
 
 window.__agyReadLimitsAndModels = function() {
