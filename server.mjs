@@ -1219,7 +1219,7 @@ async function monitorJob(job) {
         job.waitingForUser = null;
         saveJob(job);
       }
-      if (snap.hasErrorToast && snap.responseCount <= (job.responseBaseline || 0)) {
+      if (snap.hasErrorToast && !snap.isGenerating && snap.responseCount <= (job.responseBaseline || 0)) {
         const toastMsg = snap.toast || 'Something went wrong';
         job.toastRetryCount = (job.toastRetryCount || 0) + 1;
         if (job.toastRetryCount < 5) {
@@ -1270,22 +1270,49 @@ async function monitorJob(job) {
       }
       if (
         canFallbackToHydrogen() &&
-        Date.now() - startedAt > 50_000 &&
+        Date.now() - startedAt > 240_000 &&
         snap.responseCount <= (job.responseBaseline || 0) &&
         !(job.toolCallCount > 0)
       ) {
-        await fallbackToHydrogen('4 Neon stalled >50s without invoking tools or responding');
+        await fallbackToHydrogen('4 Neon stalled >240s without invoking tools or responding');
         return;
       }
       if (!snap.isGenerating && snap.lastResponse) {
         if (snap.lastResponse === lastSeenText) {
-          if (
-            canFallbackToHydrogen() &&
-            !(job.toolCallCount > 0) &&
-            /\b(?:no|don't have|do not have|cannot access|can't access|unavailable|not available)\b.{0,80}(?:read_file|file[- ]?reading|local file|file[- ]?system|workspace tools)/i.test(snap.lastResponse)
-          ) {
-            await fallbackToHydrogen('4 Neon replied without MCP tool access');
-            return;
+          const explicitNoToolText =
+            /\b(?:no|don't|do not|cannot|can't|unable|unavailable|not available|without)\b.{0,120}\b(?:read_file|write_file|list_files|search_files|file[- ]?access|file[- ]?reading|local file|file[- ]?system|workspace tools|agy magician)\b/i.test(snap.lastResponse);
+          const explicitTaskRefusal =
+            snap.lastResponse.length < 900 &&
+            explicitNoToolText &&
+            /\b(?:TASK\.md|read_file|file[- ]?access|file[- ]?reading|local file|file[- ]?system)\b/i.test(snap.lastResponse);
+          const noToolRefusal =
+            job.modeUsed === 'chat' &&
+            !job.continueJobId &&
+            Boolean(job.connectorHandle) &&
+            ((!(job.toolCallCount > 0) && explicitNoToolText) || explicitTaskRefusal);
+          if (noToolRefusal) {
+            if (canFallbackToHydrogen()) {
+              await fallbackToHydrogen('4 Neon replied without MCP tool access');
+              return;
+            }
+            job.noToolRetryCount = (job.noToolRetryCount || 0) + 1;
+            if (job.noToolRetryCount <= 3) {
+              log('Retrying after Gemini replied without MCP tool access', {
+                jobId: job.jobId,
+                account: job.account,
+                modelUsed: job.modelUsed,
+                attempt: job.noToolRetryCount,
+                maxAttempts: 3,
+              });
+              job.waitingForUser = null;
+              job.status = 'triggering';
+              job.toolCallCount = 0;
+              saveJob(job);
+              await closeGeminiTab(job.account, job.targetId);
+              await new Promise(resolve => setTimeout(resolve, 2500));
+              await launchJob(job);
+              return;
+            }
           }
           await finishJob(job, { status: 'completed', plan: snap.lastResponse, deliveryMethod: 'direct_chat_capture', chatUrl: snap.chatUrl });
           return;

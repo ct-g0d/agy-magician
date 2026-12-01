@@ -210,6 +210,18 @@ export async function closeGeminiTab(_account, targetId) {
   if (!targetId) return;
   const sessionId = activeTabs.get(targetId);
   activeTabs.delete(targetId);
+  if (sessionId) {
+    try {
+      await sharedCdp.evalJs(sessionId, `(() => {
+        ${DEEP_HELPER}
+        const stopBtn = __qAll('button[aria-label*="Stop"], button[aria-label*="停止"], button[aria-label*="Cancel"]').find(b => !b.disabled);
+        if (stopBtn) stopBtn.click();
+      })()`);
+      await sleep(150);
+    } catch {
+      // ignore stop errors before closing
+    }
+  }
   try {
     const cfg = loadConfig();
     const wsUrl = await getHeliumWsUrl(cfg);
@@ -817,37 +829,43 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
       }
 
       if (handle) {
-        await sharedCdp.send('Input.insertText', { text: '@' }, sessionId);
-        await sleep(500);
-        await sharedCdp.send('Input.insertText', { text: handle }, sessionId);
         let attached = false;
-        const maxPickTries = modeUsed === 'task' ? 3 : 8;
-        for (let pickTry = 0; pickTry < maxPickTries; pickTry++) {
-          await sleep(400);
-          attached = await sharedCdp.evalJs(sessionId, `((name) => {
-            ${DEEP_HELPER}
-            const target = name.toLowerCase();
-            const editor = __findEditor();
-            if (editor && __qAll('[data-at-mention-chip="true"]', editor).some(c => (c.innerText || c.textContent || '').toLowerCase().includes(target))) {
-              return true;
-            }
-            const eRect = editor ? editor.getBoundingClientRect() : null;
-            const inOverlay = __qAll('.cdk-overlay-container [role="option"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container mat-option, .cdk-overlay-container button, [role="listbox"] [role="option"], [role="menu"] [role="menuitem"]');
-            const fallback = __qAll('[role="option"], [role="menuitem"], mat-option');
-            const candidates = inOverlay.length ? inOverlay : fallback;
-            const match = candidates.find(el => {
-              if (el.closest('user-query, model-response, nav, aside, bard-sidenav, side-navigation-v2, conversations-list, .conversation-items-container')) return false;
-              const rect = el.getBoundingClientRect();
-              if (rect.width < 20 || rect.height < 14 || rect.height > 120) return false;
-              if (eRect && rect.right < eRect.left) return false;
-              const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-              if (!txt || txt.length > 140) return false;
-              return txt.includes(target);
-            });
-            if (match) { match.click(); return true; }
-            return false;
-          })(${JSON.stringify(handle)})`);
-          if (attached) break;
+        const maxPickTries = modeUsed === 'task' ? 3 : 14;
+        for (let pass = 0; pass < (modeUsed === 'task' ? 1 : 2) && !attached; pass++) {
+          if (pass > 0) {
+            await clearAndFocusEditor(sessionId);
+            await sleep(800);
+          }
+          await sharedCdp.send('Input.insertText', { text: '@' }, sessionId);
+          await sleep(500);
+          await sharedCdp.send('Input.insertText', { text: handle }, sessionId);
+          for (let pickTry = 0; pickTry < maxPickTries; pickTry++) {
+            await sleep(400);
+            attached = await sharedCdp.evalJs(sessionId, `((name) => {
+              ${DEEP_HELPER}
+              const target = name.toLowerCase();
+              const editor = __findEditor();
+              if (editor && __qAll('[data-at-mention-chip="true"]', editor).some(c => (c.innerText || c.textContent || '').toLowerCase().includes(target))) {
+                return true;
+              }
+              const eRect = editor ? editor.getBoundingClientRect() : null;
+              const inOverlay = __qAll('.cdk-overlay-container [role="option"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container mat-option, .cdk-overlay-container button, [role="listbox"] [role="option"], [role="menu"] [role="menuitem"]');
+              const fallback = __qAll('[role="option"], [role="menuitem"], mat-option');
+              const candidates = inOverlay.length ? inOverlay : fallback;
+              const match = candidates.find(el => {
+                if (el.closest('user-query, model-response, nav, aside, bard-sidenav, side-navigation-v2, conversations-list, .conversation-items-container')) return false;
+                const rect = el.getBoundingClientRect();
+                if (rect.width < 20 || rect.height < 14 || rect.height > 120) return false;
+                if (eRect && rect.right < eRect.left) return false;
+                const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                if (!txt || txt.length > 140) return false;
+                return txt.includes(target);
+              });
+              if (match) { match.click(); return true; }
+              return false;
+            })(${JSON.stringify(handle)})`);
+            if (attached) break;
+          }
         }
         if (!attached) {
           if (modeUsed === 'task' || resume) {
