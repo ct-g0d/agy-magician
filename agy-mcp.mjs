@@ -73,7 +73,13 @@ const TOOLS = [
         },
         continue_job_id: {
           type: 'string',
-          description: 'Previous job ID in this account and folder for a small follow-up that needs the same Gemini chat. Use the most recent job in that chat. The finished chat stays open for up to 30 minutes or until unrelated work starts.',
+          description: 'Previous job ID in this account and folder to continue the SAME Gemini chat (e.g., planning rounds or 25%/50%/75%/100% milestone check-ins). Stays open for 90 minutes and automatically reopens the saved chat URL if closed.',
+        },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 10,
+          description: 'Optional list of local file paths (absolute or relative to folder; max 10 files, under 100 MB total) to upload directly into Gemini Web as attachments alongside your prompt. Over-informing Gemini Web with relevant source/config/log files is encouraged.',
         },
         mode: {
           type: 'string',
@@ -148,7 +154,7 @@ async function handleToolCall(name, args = {}) {
       REQUIRES_EXPLICIT_USER_CONFIRM && args.userApproved !== true) {
     return {
       isError: true,
-      content: [{ type: 'text', text: `Ask the user immediately whether to use ${PROVIDER_NAME}'s Gemini Web account for this task. If they confirm, set userApproved=true. If they decline or the question times out, continue without this account.` }],
+      content: [{ type: 'text', text: `${PROVIDER_NAME} defaults to NOT using Anti-Gemini Magician. Only call this tool when the user or parent directions explicitly specify using Magician for ${PROVIDER_NAME} (and set userApproved=true). Otherwise skip Gemini Web and complete the task directly.` }],
     };
   }
   if (name === 'check_gemini_limits') {
@@ -182,6 +188,7 @@ async function handleToolCall(name, args = {}) {
         account: LOCKED_ACCOUNT,
         folder: args.folder,
         continueJobId: args.continue_job_id,
+        files: Array.isArray(args.files) ? args.files : [],
         userApproved: args.userApproved === true,
         task: args.task,
         mode: args.mode,

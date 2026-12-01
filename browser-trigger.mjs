@@ -50,8 +50,14 @@ class BrowserCdp {
     this.wsUrl = null;
     this.nextId = 1;
     this.pending = new Map();
+    this.eventListeners = new Set();
     this.keepaliveTimer = null;
     this.connectPromise = null;
+  }
+
+  onEvent(fn) {
+    this.eventListeners.add(fn);
+    return () => this.eventListeners.delete(fn);
   }
 
   startKeepalive() {
@@ -104,6 +110,11 @@ class BrowserCdp {
       ws.addEventListener('message', (evt) => {
         try {
           const msg = JSON.parse(String(evt.data));
+          if (msg.method && this.eventListeners.size) {
+            for (const fn of this.eventListeners) {
+              try { fn(msg); } catch { /* ignore listener errors */ }
+            }
+          }
           if (msg.id && this.pending.has(msg.id)) {
             const { resolve: res, reject: rej } = this.pending.get(msg.id);
             this.pending.delete(msg.id);
@@ -147,10 +158,10 @@ class BrowserCdp {
     });
   }
 
-  async evalJs(sessionId, expression) {
+  async evalJs(sessionId, expression, userGesture = false) {
     const res = await this.send(
       'Runtime.evaluate',
-      { expression, returnByValue: true, awaitPromise: true },
+      { expression, returnByValue: true, awaitPromise: true, ...(userGesture ? { userGesture: true } : {}) },
       sessionId
     );
     if (res.exceptionDetails) {
@@ -738,7 +749,130 @@ export function triggerGeminiPrompt(opts) {
   return run;
 }
 
-async function triggerGeminiPromptInternal({ account, prompt, mode = 'chat', model = '', effort = 'medium', resume = null }) {
+async function attachFilesToGemini(sessionId, files) {
+  if (!Array.isArray(files) || !files.length) return { ok: true, count: 0 };
+
+  await sharedCdp.send('DOM.enable', {}, sessionId);
+  await sharedCdp.send('Network.enable', {}, sessionId).catch(() => {});
+  await sharedCdp.send('Page.setInterceptFileChooserDialog', { enabled: true }, sessionId);
+
+  let resolveChooser = null;
+  const chooserPromise = new Promise((resolve) => { resolveChooser = resolve; });
+  const uploadReqIds = new Set();
+  const processReqIds = new Set();
+  let uploadDoneCount = 0;
+  let processDoneCount = 0;
+  const unsub = sharedCdp.onEvent((msg) => {
+    if (msg.sessionId !== sessionId) return;
+    if (msg.method === 'Page.fileChooserOpened' && msg.params?.backendNodeId) {
+      resolveChooser?.(msg.params.backendNodeId);
+    } else if (msg.method === 'Network.requestWillBeSent') {
+      const url = String(msg.params?.request?.url || '');
+      const method = String(msg.params?.request?.method || '');
+      if (method === 'POST' && /push\.clients6\.google\.com\/upload/i.test(url)) {
+        uploadReqIds.add(msg.params.requestId);
+      } else if (method === 'POST' && /ProcessFile/i.test(url)) {
+        processReqIds.add(msg.params.requestId);
+      }
+    } else if (msg.method === 'Network.loadingFinished') {
+      const rid = msg.params?.requestId;
+      if (uploadReqIds.has(rid)) {
+        uploadReqIds.delete(rid);
+        uploadDoneCount += 1;
+      }
+      if (processReqIds.has(rid)) {
+        processReqIds.delete(rid);
+        processDoneCount += 1;
+      }
+    } else if (msg.method === 'Network.loadingFailed') {
+      uploadReqIds.delete(msg.params?.requestId);
+      processReqIds.delete(msg.params?.requestId);
+    }
+  });
+
+  try {
+    const clickedPlus = await sharedCdp.evalJs(sessionId, `(() => {
+      ${DEEP_HELPER}
+      const btn = __qAll('button').find(b => {
+        if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+        const r = b.getBoundingClientRect();
+        if (r.width < 10 || r.height < 10) return false;
+        const label = (b.getAttribute('aria-label') || b.getAttribute('mattooltip') || b.textContent || '').toLowerCase();
+        return label.includes('upload') || label.includes('add files') || label.includes('上传');
+      });
+      if (btn) { btn.click(); return true; }
+      return false;
+    })()`, true);
+
+    if (!clickedPlus) {
+      return { ok: false, message: 'Could not find the "Upload & tools" button in Gemini Web to attach files.' };
+    }
+    await sleep(700);
+
+    const clickedUpload = await sharedCdp.evalJs(sessionId, `(() => {
+      ${DEEP_HELPER}
+      const items = __qAll('.cdk-overlay-container button, .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="option"]');
+      const m = items.find(el => /upload files|上传文件/i.test((el.innerText || el.textContent || el.getAttribute('aria-label') || '')));
+      if (m) { m.click(); return true; }
+      return false;
+    })()`, true);
+
+    if (!clickedUpload) {
+      await sharedCdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, sessionId).catch(() => {});
+      await sharedCdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, sessionId).catch(() => {});
+      return { ok: false, message: 'Could not find the "Upload files" option in Gemini Web.' };
+    }
+
+    const backendNodeId = await Promise.race([
+      chooserPromise,
+      sleep(6000).then(() => null),
+    ]);
+    if (!backendNodeId) {
+      return { ok: false, message: 'Gemini Web did not open its file input after clicking "Upload files".' };
+    }
+
+    await sharedCdp.send('DOM.setFileInputFiles', { files, backendNodeId }, sessionId);
+
+    const stems = files.map(f => path.parse(f).name.toLowerCase()).filter(Boolean);
+    let visibleSince = 0;
+    for (let i = 0; i < 90; i++) {
+      await sleep(800);
+      const st = await sharedCdp.evalJs(sessionId, `((expectedStems) => {
+        ${DEEP_HELPER}
+        const bodyText = (document.body.innerText || '').toLowerCase();
+        const toast = __qAll('[role="alert"], .mat-mdc-snack-bar-label, snack-bar-container')
+          .map(el => (el.textContent || '').trim()).filter(Boolean).join(' | ');
+        const uploadError = /couldn't upload|cannot upload|can't upload|failed to upload|unsupported|too large|file limit|无法上传|不支持/i.test(toast);
+        const matched = expectedStems.filter(s => bodyText.includes(s)).length;
+        const uploaderSpinners = __qAll('uploader-file-preview mat-progress-spinner, uploader-file-preview mat-progress-bar, [class*="file-preview"] mat-progress-spinner, [class*="file-preview"] [role="progressbar"]').length;
+        return { matched, total: expectedStems.length, uploaderSpinners, uploadError, toast };
+      })(${JSON.stringify(stems)})`);
+
+      if (st?.uploadError) {
+        return { ok: false, message: `Gemini Web rejected an attached file: ${st.toast}` };
+      }
+      const allVisible = st && st.matched >= st.total && st.uploaderSpinners === 0;
+      const inFlight = uploadReqIds.size > 0 || processReqIds.size > 0;
+      const netDone = !inFlight && (processDoneCount >= files.length || (uploadDoneCount >= files.length && visibleSince && Date.now() - visibleSince >= 3500));
+      if (allVisible) {
+        if (!visibleSince) visibleSince = Date.now();
+        if (netDone || (!inFlight && Date.now() - visibleSince >= 6000)) {
+          await sleep(600);
+          return { ok: true, count: files.length };
+        }
+      } else {
+        visibleSince = 0;
+      }
+    }
+
+    return { ok: false, message: `Timed out waiting for Gemini Web to finish uploading ${files.length} attached file(s).` };
+  } finally {
+    unsub();
+    await sharedCdp.send('Page.setInterceptFileChooserDialog', { enabled: false }, sessionId).catch(() => {});
+  }
+}
+
+async function triggerGeminiPromptInternal({ account, prompt, mode = 'chat', model = '', effort = 'medium', files = [], resume = null }) {
   const cfg = loadConfig();
   const acct = cfg.accounts[account];
   if (!acct) throw new Error(`Unknown account: ${account}`);
@@ -753,9 +887,10 @@ async function triggerGeminiPromptInternal({ account, prompt, mode = 'chat', mod
   const wsUrl = await getHeliumWsUrl(cfg);
   await sharedCdp.ensureConnected(wsUrl);
 
-  const geminiUrl = `https://gemini.google.com/u/${acct.googleUserIndex}/app`;
+  const isReopen = Boolean(resume?.reopen && resume?.chatUrl);
+  const geminiUrl = isReopen ? resume.chatUrl : `https://gemini.google.com/u/${acct.googleUserIndex}/app`;
   const isDedicatedHeadless = Number(cfg.browserDebugPort || 0) > 0;
-  const { targetId } = resume || await sharedCdp.send('Target.createTarget', {
+  const { targetId } = (!isReopen && resume) || await sharedCdp.send('Target.createTarget', {
     url: geminiUrl,
     background: !isDedicatedHeadless,
   });
@@ -765,7 +900,7 @@ async function triggerGeminiPromptInternal({ account, prompt, mode = 'chat', mod
 
   let keepTab = false;
   try {
-    const result = await submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, mode, model, effort, resume });
+    const result = await submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, mode, model, effort, files, resume });
     keepTab = result.ok;
     return result;
   } finally {
@@ -773,9 +908,10 @@ async function triggerGeminiPromptInternal({ account, prompt, mode = 'chat', mod
   }
 }
 
-async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, mode, model, effort, resume }) {
+async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, mode, model, effort, files = [], resume }) {
+  const isReopen = Boolean(resume?.reopen);
   let sessionId = activeTabs.get(targetId);
-  if (!resume) {
+  if (!resume || isReopen) {
     ({ sessionId } = await sharedCdp.send('Target.attachToTarget', { targetId, flatten: true }));
     activeTabs.set(targetId, sessionId);
     await sharedCdp.send('Page.enable', {}, sessionId);
@@ -784,7 +920,7 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
     return { ok: false, message: 'The previous Gemini chat has closed.' };
   }
 
-  const state = await waitForGeminiReady(sessionId, geminiUrl, resume ? 1 : 3);
+  const state = await waitForGeminiReady(sessionId, geminiUrl, (!resume || isReopen) ? 3 : 1);
   if (state?.status === 'needs_login') {
     return {
       ok: false,
@@ -809,6 +945,7 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
 
   let before = null;
   if (resume) {
+    if (isReopen) await sleep(1500);
     before = await inspectGeminiTab(targetId);
     if (!before?.chatUrl || before.chatUrl !== resume.chatUrl || !before.responseCount || before.isGenerating || before.needsUserApproval) {
       return { ok: false, message: 'The previous Gemini chat changed or is busy. Start a fresh job if needed.' };
@@ -832,7 +969,15 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
     return { ok: false, message: `Could not select model "${effectiveModel}" (${modelUsed || 'picker failed'}). No prompt was sent.` };
   }
 
+  if (Array.isArray(files) && files.length) {
+    const attachedFiles = await attachFilesToGemini(sessionId, files);
+    if (!attachedFiles.ok) {
+      return { ok: false, message: attachedFiles.message || 'Failed to attach files in Gemini Web.' };
+    }
+  }
+
   const handle = String(acct.connectorHandle || '').trim();
+  const skipChatConnectorForAttachments = modeUsed === 'chat' && Array.isArray(files) && files.length > 0;
   let lastSendError = '';
 
   for (let sendAttempt = 0; sendAttempt < 5; sendAttempt++) {
@@ -842,7 +987,7 @@ async function submitGeminiPrompt({ account, acct, geminiUrl, targetId, prompt, 
         return { ok: false, message: 'Could not focus the Gemini input box.' };
       }
 
-      if (handle) {
+      if (handle && !skipChatConnectorForAttachments) {
         let attached = false;
         const maxPickTries = modeUsed === 'task' ? 3 : 14;
         for (let pass = 0; pass < (modeUsed === 'task' ? 1 : 2) && !attached; pass++) {

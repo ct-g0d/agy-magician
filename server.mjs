@@ -82,8 +82,26 @@ const jobs = new Map();
 const activeJobs = new Map();
 const jobQueues = new Map();
 const idleChats = new Map();
-const FOLLOW_UP_WINDOW_MS = 30 * 60 * 1000;
+const FOLLOW_UP_WINDOW_MS = 90 * 60 * 1000;
+const MAX_ATTACH_FILES = 10;
+const MAX_ATTACH_TOTAL_BYTES = 100 * 1024 * 1024;
 const authFailures = { count: 0, lockedUntil: 0 };
+
+function loadJobFromDisk(jobId) {
+  if (!jobId || !/^[a-z0-9_-]+$/i.test(jobId)) return null;
+  const p = path.join(JOBS_DIR, `${jobId}.json`);
+  try {
+    if (!fs.existsSync(p)) return null;
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (parsed?.jobId === jobId) {
+      jobs.set(jobId, parsed);
+      return parsed;
+    }
+  } catch {
+    // ignore corrupt job file
+  }
+  return null;
+}
 
 // Load persisted jobs
 for (const f of fs.readdirSync(JOBS_DIR)) {
@@ -182,6 +200,40 @@ function validateProjectFolder(folderPath) {
     throw new Error(`Folder does not exist or is not a directory: ${resolved}`);
   }
   return requireAllowedPath(fs.realpathSync.native(resolved));
+}
+
+function validateAttachmentFiles(folder, rawFiles) {
+  if (rawFiles === undefined || rawFiles === null) return [];
+  if (!Array.isArray(rawFiles)) throw new Error('files must be an array of file paths.');
+  const unique = [];
+  const seen = new Set();
+  let totalBytes = 0;
+  for (const item of rawFiles) {
+    const raw = String(item || '').trim();
+    if (!raw) continue;
+    const resolved = resolveFilePath(folder, raw, true);
+    const key = resolved.toLowerCase();
+    if (seen.has(key)) continue;
+    const lowerParts = resolved.toLowerCase().split(path.sep);
+    const base = lowerParts.at(-1) || '';
+    if (lowerParts.includes('.git') || base === '.env' || base.startsWith('.env.')) {
+      throw new Error(`Attaching .git or .env files is blocked for safety: ${path.basename(resolved)}`);
+    }
+    const stat = fs.statSync(resolved, { throwIfNoEntry: false });
+    if (!stat || !stat.isFile()) {
+      throw new Error(`Attachment file does not exist or is not a regular file: ${raw}`);
+    }
+    totalBytes += stat.size;
+    if (totalBytes >= MAX_ATTACH_TOTAL_BYTES) {
+      throw new Error(`Total attachment size must be under 100 MB (got ${(totalBytes / (1024 * 1024)).toFixed(1)} MB).`);
+    }
+    seen.add(key);
+    unique.push(resolved);
+  }
+  if (unique.length > MAX_ATTACH_FILES) {
+    throw new Error(`Too many attachments: max ${MAX_ATTACH_FILES} files per message (got ${unique.length}).`);
+  }
+  return unique;
 }
 
 function resolveExistingAncestors(target) {
@@ -1029,6 +1081,9 @@ function buildJobPrompt(job) {
       : 'Windows file access is read-only for this job.';
     return `${job.task}\n\nIf this task needs local Windows files and the bridge connector is available, read "job:${jobId}/TASK.md" with read_file. ${fileAccess} Report your result in the task thread.`;
   }
+  if (Array.isArray(job.files) && job.files.length > 0 && !allowWrite) {
+    return job.task;
+  }
   const result = allowWrite
     ? 'Make the requested project edits with write_file and summarize them in your reply.'
     : 'Use read-only tools and put your complete plan directly in your reply.';
@@ -1050,7 +1105,19 @@ async function startNextJob(account) {
   if (!queue.length) jobQueues.delete(account);
   activeJobs.set(account, job);
   const idle = idleChats.get(account);
-  const resume = idle && !idle.closing && idle.job.jobId === job.continueJobId ? idle.job : null;
+  let resume = idle && !idle.closing && idle.job.jobId === job.continueJobId ? idle.job : null;
+  if (job.continueJobId && !resume) {
+    const prev = jobs.get(job.continueJobId) || loadJobFromDisk(job.continueJobId);
+    if (prev?.account === account && prev?.chatUrl && /^https:\/\/gemini\.google\.com\/u\/\d+\/app\/[a-z0-9]+/i.test(prev.chatUrl)) {
+      resume = {
+        targetId: null,
+        chatUrl: prev.chatUrl,
+        modeUsed: prev.modeUsed || prev.mode || 'chat',
+        modelUsed: prev.modelUsed || 'default',
+        reopen: true,
+      };
+    }
+  }
   job.status = 'triggering';
   try {
     if (job.continueJobId && !resume) {
@@ -1059,7 +1126,7 @@ async function startNextJob(account) {
     }
     idleChats.delete(account);
     clearTimeout(idle?.timer);
-    if (idle && !resume) await (idle.closing || closeGeminiTab(account, idle.job.targetId));
+    if (idle && (!resume || resume.reopen)) await (idle.closing || closeGeminiTab(account, idle.job.targetId));
     await launchJob(job, resume);
   } catch (err) {
     await finishJob(job, { status: 'trigger_failed', error: String(err?.message || err) });
@@ -1070,7 +1137,7 @@ async function launchJob(job, resume = null) {
   job.status = 'triggering';
   job.targetId = resume?.targetId || null;
   job.resumeMeta = resume
-    ? { targetId: resume.targetId, chatUrl: resume.chatUrl, modeUsed: resume.modeUsed, modelUsed: resume.modelUsed }
+    ? { targetId: resume.targetId || null, chatUrl: resume.chatUrl, modeUsed: resume.modeUsed, modelUsed: resume.modelUsed, reopen: Boolean(resume.reopen) }
     : null;
   try {
     saveJob(job);
@@ -1080,11 +1147,16 @@ async function launchJob(job, resume = null) {
       mode: job.mode,
       model: job.model,
       effort: job.effort,
+      files: job.files || [],
       resume,
     });
     if (!trig.ok) {
       await finishJob(job, { status: trig.needsLogin ? 'needs_login' : 'trigger_failed', error: trig.message });
       return;
+    }
+    if (job.resumeMeta) {
+      job.resumeMeta.targetId = trig.targetId;
+      job.resumeMeta.reopen = false;
     }
     Object.assign(job, {
       status: 'running',
@@ -1288,6 +1360,7 @@ async function monitorJob(job) {
           const noToolRefusal =
             job.modeUsed === 'chat' &&
             !job.continueJobId &&
+            !(Array.isArray(job.files) && job.files.length > 0 && !job.allowWrite) &&
             Boolean(job.connectorHandle) &&
             ((!(job.toolCallCount > 0) && explicitNoToolText) || explicitTaskRefusal);
           if (noToolRefusal) {
@@ -1396,12 +1469,13 @@ const server = http.createServer(async (req, res) => {
         const task = String(body.task || '').trim();
         if (!task) throw new Error('Missing task');
         const continueJobId = String(body.continueJobId || '').trim();
-        const previous = continueJobId ? jobs.get(continueJobId) : null;
+        const previous = continueJobId ? (jobs.get(continueJobId) || loadJobFromDisk(continueJobId)) : null;
         if (continueJobId) {
           if (!previous || previous.account !== account || previous.folder.toLowerCase() !== folder.toLowerCase()) {
             throw new Error('A follow-up must use a previous job from this account and project folder.');
           }
         }
+        const files = validateAttachmentFiles(folder, body.files);
         const mode = previous?.mode || (body.mode === 'task' ? 'task' : 'chat');
         const model = String(body.model || '').trim();
         const effort = ['low', 'medium', 'high'].includes(String(body.effort || '').toLowerCase())
@@ -1420,6 +1494,7 @@ const server = http.createServer(async (req, res) => {
           folder,
           fileScope: 'computer',
           task,
+          files,
           mode,
           model,
           effort,
@@ -1435,7 +1510,7 @@ const server = http.createServer(async (req, res) => {
         };
         job.prompt = buildJobPrompt(job);
         saveJob(job);
-        log('Local job created', { jobId, account, mode, model: model || 'default', folder: path.basename(folder) });
+        log('Local job created', { jobId, account, mode, model: model || 'default', folder: path.basename(folder), files: files.length });
 
         if (body.trigger !== false) enqueueJob(job);
 
