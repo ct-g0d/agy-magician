@@ -11,4 +11,4 @@ Zero-dependency Node.js 22+ local MCP bridge (`server.mjs`, `agy-mcp.mjs`) conne
 - **1-to-1 account lock & remote failsafe:** Preserve per-agent `BRIDGE_ACCOUNT` locking and read-only fallback on unattended/remote jobs.
 - **Hidden spawns:** Always spawn background processes hidden (`windowsHide: true` / `run-hidden.vbs`).
 - **UI & design:** Follow [DESIGN.md](DESIGN.md) for any local web/auth UI.
-- **Git & PRs:** Branch off `main` and open a PR instead of pushing directly to `main`.
+- **Git & PRs:** Branch off `main`, open a PR, verify checks pass, and **always merge your PR** once ready—then sync local `main` and delete the merged branch. Never leave completed PRs sitting open unless asked.
